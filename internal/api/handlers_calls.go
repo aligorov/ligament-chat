@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/aligorov/ligament-chat/internal/store"
@@ -98,20 +99,31 @@ func (s *Server) handleCallStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.st.UpdateCallSession(r.Context(), callID, req.Status, false, nil); err != nil {
+	if err := s.st.UpdateCallSession(r.Context(), callID, req.Status, call.IsRecorded, call.RecorderSessionID); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed_to_update_call"})
 		return
+	}
+
+	isEnding := req.Status == "ended" || req.Status == "rejected" || req.Status == "missed"
+	wasAlreadyEnded := call.Status == "ended" || call.Status == "rejected" || call.Status == "missed"
+	if isEnding && !wasAlreadyEnded && call.IsRecorded {
+		go func() {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			s.notifyCoreCallEnded(bgCtx, callID, req.Status)
+		}()
 	}
 
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
 type toggleRecordingReq struct {
-	Record bool `json:"record"`
+	Record  bool `json:"record"`
+	IsVideo bool `json:"is_video,omitempty"`
 }
 
 // handleToggleRecording — POST /api/v1/calls/{id}/record
-// Переключение записи звонка в ligament-recoder
+// Переключение записи звонка через Core / ligament-recoder
 func (s *Server) handleToggleRecording(w http.ResponseWriter, r *http.Request) {
 	claims, _ := claimsFromContext(r.Context())
 	userID := getUserID(claims)
@@ -141,46 +153,145 @@ func (s *Server) handleToggleRecording(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var recSessionID *uuid.UUID
-	if req.Record {
-		genID := uuid.New()
-		recSessionID = &genID
-
-		// Если рекордер настроен, уведомляем Ingest API
-		if s.recorderURL != "" {
-			go s.notifyRecorderCallStart(context.Background(), *recSessionID, callID)
-		}
+	if call.Status == "ended" || call.Status == "rejected" || call.Status == "missed" {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "call_already_ended"})
+		return
 	}
 
-	if err := s.st.UpdateCallSession(r.Context(), callID, "active", req.Record, recSessionID); err != nil {
+	status := call.Status
+	if status == "" {
+		status = "active"
+	}
+
+	if req.Record {
+		recID := callID
+		if err := s.st.UpdateCallSession(r.Context(), callID, status, true, &recID); err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed_to_update_recording_state"})
+			return
+		}
+
+		callerDisplay := call.CallerUserID
+		targetDisplay := call.CalleeUserID
+		if claims != nil && claims.ActorName != "" {
+			if userID == call.CallerUserID {
+				callerDisplay = claims.ActorName
+			} else if userID == call.CalleeUserID {
+				targetDisplay = claims.ActorName
+			}
+		}
+
+		go func() {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			s.notifyCoreCallStarted(bgCtx, callID, call.CallerUserID, callerDisplay, call.CalleeUserID, targetDisplay, call.ChatID.String(), req.IsVideo)
+		}()
+
+		if s.hub != nil {
+			recMsg := HubMessage{
+				Type:   "call.recording",
+				ChatID: call.ChatID.String(),
+				Payload: map[string]any{
+					"call_id":             callID.String(),
+					"is_recorded":         true,
+					"recorder_session_id": recID.String(),
+				},
+			}
+			s.hub.SendDirect(call.CallerUserID, recMsg)
+			if call.CalleeUserID != call.CallerUserID {
+				s.hub.SendDirect(call.CalleeUserID, recMsg)
+			}
+		}
+
+		writeJSON(w, http.StatusOK, map[string]any{
+			"is_recorded":         true,
+			"recorder_session_id": recID,
+		})
+		return
+	}
+
+	// req.Record == false
+	if err := s.st.UpdateCallSession(r.Context(), callID, status, false, nil); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed_to_update_recording_state"})
 		return
 	}
 
+	if call.IsRecorded {
+		go func() {
+			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			s.notifyCoreCallEnded(bgCtx, callID, "user_stopped")
+		}()
+	}
+
+	if s.hub != nil {
+		recMsg := HubMessage{
+			Type:   "call.recording",
+			ChatID: call.ChatID.String(),
+			Payload: map[string]any{
+				"call_id":     callID.String(),
+				"is_recorded": false,
+			},
+		}
+		s.hub.SendDirect(call.CallerUserID, recMsg)
+		if call.CalleeUserID != call.CallerUserID {
+			s.hub.SendDirect(call.CalleeUserID, recMsg)
+		}
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"is_recorded":         req.Record,
-		"recorder_session_id": recSessionID,
+		"is_recorded": false,
 	})
 }
 
-func (s *Server) notifyRecorderCallStart(ctx context.Context, recID, callID uuid.UUID) {
-	body, _ := json.Marshal(map[string]any{
-		"session_id":   recID.String(),
-		"session_kind": "call",
-		"actor_name":   "Ligament Call",
-		"metadata": map[string]any{
-			"call_id": callID.String(),
-		},
+func (s *Server) notifyCoreCallStarted(ctx context.Context, callID uuid.UUID, callerUsername, callerDisplay, targetUsername, targetDisplay, chatID string, isVideo bool) {
+	if s.coreURL == "" {
+		return
+	}
+	payload, err := json.Marshal(map[string]any{
+		"call_id":         callID.String(),
+		"caller_username": callerUsername,
+		"caller_display":  callerDisplay,
+		"target_username": targetUsername,
+		"target_display":  targetDisplay,
+		"chat_id":         chatID,
+		"is_video":        isVideo,
 	})
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.recorderURL+"/api/v1/ingest/sessions/start", bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	endpoint := strings.TrimRight(s.coreURL, "/") + "/apps/chat/api/v1/internal/call-started"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Do(req)
-	if err == nil {
+	if err == nil && resp != nil {
+		_ = resp.Body.Close()
+	}
+}
+
+func (s *Server) notifyCoreCallEnded(ctx context.Context, callID uuid.UUID, reason string) {
+	if s.coreURL == "" {
+		return
+	}
+	payload, err := json.Marshal(map[string]any{
+		"call_id": callID.String(),
+		"reason":  reason,
+	})
+	if err != nil {
+		return
+	}
+	endpoint := strings.TrimRight(s.coreURL, "/") + "/apps/chat/api/v1/internal/call-ended"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	client := &http.Client{Timeout: 5 * time.Second}
+	resp, err := client.Do(req)
+	if err == nil && resp != nil {
 		_ = resp.Body.Close()
 	}
 }

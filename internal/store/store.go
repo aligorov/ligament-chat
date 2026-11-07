@@ -1006,8 +1006,8 @@ func (s *Store) UpdateCallSession(ctx context.Context, callID uuid.UUID, status 
 		SET status = $2,
 		    is_recorded = $3,
 		    recorder_session_id = COALESCE($4, recorder_session_id),
-		    started_at = COALESCE($5, started_at),
-		    ended_at = COALESCE($6, ended_at)
+		    started_at = COALESCE(started_at, $5),
+		    ended_at = COALESCE(ended_at, $6)
 		WHERE id = $1
 	`, callID, status, isRecorded, recID, startedAt, endedAt)
 	return err
