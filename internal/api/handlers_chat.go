@@ -663,17 +663,20 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 	// Отправитель автоматически сдвигает свой read pointer на отправленное сообщение
 	_ = s.st.UpdateReadPointer(r.Context(), chatID, req.TopicID, userID, msg.ID)
 
-	// Broadcast нового сообщения в WebSocket комнату
-	s.hub.BroadcastToRoom("chat:"+chatID.String(), HubMessage{
+	roomName := "chat:" + chatID.String()
+	wsMsg := HubMessage{
 		Type:    "chat.message",
 		ChatID:  chatID.String(),
 		TopicID: req.TopicID,
 		Payload: map[string]any{
 			"message": msg,
 		},
-	})
+	}
 
-	// Асинхронно уведомляем Core для отправки мгновенного push офлайн-участникам
+	// Broadcast нового сообщения в WebSocket комнату
+	s.hub.BroadcastToRoom(roomName, wsMsg)
+
+	// Асинхронно доставляем событие онлайн-участникам вне комнаты и отправляем push отсутствующим
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
@@ -681,8 +684,8 @@ func (s *Server) handleSendMessage(w http.ResponseWriter, r *http.Request) {
 		if err != nil || len(members) == 0 {
 			return
 		}
-		roomName := "chat:" + chatID.String()
 		for _, memberID := range members {
+			s.hub.SendDirectIfNotInRoom(memberID, roomName, wsMsg)
 			if memberID == userID {
 				continue
 			}

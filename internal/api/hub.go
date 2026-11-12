@@ -60,11 +60,25 @@ type Hub struct {
 	roomClients   map[string]map[*Client]bool
 	userPresences map[string]*store.UserPresence
 	pendingCalls  map[string]*PendingCall // targetUserID -> PendingCall
+	activeCalls   map[string]*ActiveCall  // callPairKey(callerID, calleeID) -> ActiveCall
 	coreURL       string
 	register      chan *Client
 	unregister    chan *Client
 	broadcast     chan *broadcastEvent
 	direct        chan *directEvent
+}
+
+// ActiveCall отслеживает жизненный цикл P2P звонка от offer до answer/завершения
+type ActiveCall struct {
+	CallID     string
+	CallerID   string
+	CallerName string
+	CalleeID   string
+	ChatID     string
+	TopicID    int64
+	IsVideo    bool
+	Connected  bool
+	StartedAt  time.Time
 }
 
 // PendingCall представляет отложенный входящий вызов (когда адресат временно не в сети / в фоне)
@@ -88,6 +102,7 @@ type broadcastEvent struct {
 type directEvent struct {
 	targetUserID string
 	exceptClient *Client
+	excludeRoom  string
 	data         []byte
 }
 
@@ -98,6 +113,7 @@ func NewHub(st ...*store.Store) *Hub {
 		roomClients:   make(map[string]map[*Client]bool),
 		userPresences: make(map[string]*store.UserPresence),
 		pendingCalls:  make(map[string]*PendingCall),
+		activeCalls:   make(map[string]*ActiveCall),
 		register:      make(chan *Client),
 		unregister:    make(chan *Client),
 		broadcast:     make(chan *broadcastEvent, 256),
@@ -229,6 +245,168 @@ func (h *Hub) AddPendingCallCandidate(callerID, targetID string, payload map[str
 		return true
 	}
 	return false
+}
+
+func callPairKey(userA, userB string) string {
+	if userA < userB {
+		return userA + "\x00" + userB
+	}
+	return userB + "\x00" + userA
+}
+
+// StartActiveCall регистрирует начатый вызов для отслеживания ответа или пропуска
+func (h *Hub) StartActiveCall(callerID, callerName, calleeID, chatID string, topicID int64, isVideo bool, callID string) *ActiveCall {
+	if strings.TrimSpace(callID) == "" {
+		callID = uuid.NewString()
+	}
+	if strings.TrimSpace(callerName) == "" {
+		callerName = callerID
+	}
+	ac := &ActiveCall{
+		CallID:     callID,
+		CallerID:   callerID,
+		CallerName: callerName,
+		CalleeID:   calleeID,
+		ChatID:     chatID,
+		TopicID:    topicID,
+		IsVideo:    isVideo,
+		StartedAt:  time.Now(),
+	}
+	h.mu.Lock()
+	h.activeCalls[callPairKey(callerID, calleeID)] = ac
+	h.mu.Unlock()
+	return ac
+}
+
+// MarkActiveCallConnected отмечает, что абонент ответил на звонок
+func (h *Hub) MarkActiveCallConnected(userA, userB string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if ac, ok := h.activeCalls[callPairKey(userA, userB)]; ok {
+		ac.Connected = true
+	}
+}
+
+// ConsumeCallIfMissed завершает отслеживание вызова и возвращает ActiveCall, только если ответ не состоялся
+func (h *Hub) ConsumeCallIfMissed(userA, userB string) (*ActiveCall, bool) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	key := callPairKey(userA, userB)
+	ac, ok := h.activeCalls[key]
+	if !ok {
+		return nil, false
+	}
+	delete(h.activeCalls, key)
+	if ac.Connected {
+		return nil, false
+	}
+	return ac, true
+}
+
+func (h *Hub) finishMissedCall(ac *ActiveCall, reason string) {
+	if ac == nil {
+		return
+	}
+	go h.notifyCoreCallDismiss(ac.CalleeID, ac.CallerID, ac.ChatID, reason)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		h.RecordMissedCall(ctx, ac.CallID, ac.CallerID, ac.CallerName, ac.CalleeID, ac.ChatID, ac.TopicID, ac.IsVideo, reason)
+	}()
+}
+
+// RecordMissedCall идемпотентно сохраняет сообщение о пропущенном звонке, рассылает WS и отправляет push в Core
+func (h *Hub) RecordMissedCall(ctx context.Context, callID, callerID, callerName, calleeID, chatID string, topicID int64, isVideo bool, reason string) {
+	if h.st == nil || strings.TrimSpace(callerID) == "" || strings.TrimSpace(calleeID) == "" {
+		return
+	}
+	if strings.TrimSpace(callID) == "" {
+		callID = uuid.NewString()
+	}
+	if strings.TrimSpace(callerName) == "" {
+		callerName = callerID
+	}
+
+	chatUUID, err := uuid.Parse(strings.TrimSpace(chatID))
+	if err != nil || chatUUID == uuid.Nil {
+		dmChat, dmErr := h.st.GetOrCreateDirectChat(ctx, callerID, calleeID, callerName, calleeID)
+		if dmErr != nil || dmChat == nil {
+			slog.Warn("hub.missed_call_resolve_chat_failed", "error", dmErr, "caller", callerID, "callee", calleeID)
+			return
+		}
+		chatUUID = dmChat.ID
+	}
+
+	body := "📞 Пропущенный звонок"
+	if isVideo {
+		body = "📹 Пропущенный видеозвонок"
+	}
+
+	msg := &store.Message{
+		ChatID:      chatUUID,
+		TopicID:     topicID,
+		SenderID:    callerID,
+		SenderName:  callerName,
+		ClientMsgID: "call_missed_" + callID,
+		Body:        body,
+		Kind:        store.MsgKindLinkCall,
+		Metadata: map[string]any{
+			"call_id":        callID,
+			"call_status":    "missed",
+			"call_reason":    reason,
+			"is_video":       isVideo,
+			"caller_user_id": callerID,
+			"callee_user_id": calleeID,
+		},
+	}
+	if err := h.st.SendMessage(ctx, msg, nil); err != nil {
+		slog.Warn("hub.missed_call_save_failed", "error", err, "chat_id", chatUUID.String(), "call_id", callID)
+		return
+	}
+	_ = h.st.UpdateReadPointer(ctx, chatUUID, topicID, callerID, msg.ID)
+
+	roomName := "chat:" + chatUUID.String()
+	evMsg := HubMessage{
+		Type:    "chat.message",
+		ChatID:  chatUUID.String(),
+		TopicID: topicID,
+		Payload: map[string]any{
+			"message": msg,
+		},
+	}
+	h.BroadcastToRoom(roomName, evMsg)
+	h.SendDirectIfNotInRoom(callerID, roomName, evMsg)
+	h.SendDirectIfNotInRoom(calleeID, roomName, evMsg)
+
+	if !h.IsUserInRoom(roomName, calleeID) {
+		h.notifyCoreMessage(calleeID, chatUUID.String(), callerName, callerName, body)
+	}
+}
+
+// notifyCoreCallDismiss уведомляет Core о необходимости скрыть уведомление о входящем звонке на других устройствах
+func (h *Hub) notifyCoreCallDismiss(targetUser, callerID, chatID, reason string) {
+	h.mu.RLock()
+	coreURL := h.coreURL
+	h.mu.RUnlock()
+
+	if coreURL == "" {
+		return
+	}
+	payload, err := json.Marshal(map[string]any{
+		"target_user": targetUser,
+		"caller":      callerID,
+		"chat_id":     chatID,
+		"reason":      reason,
+	})
+	if err != nil {
+		return
+	}
+	endpoint := strings.TrimRight(coreURL, "/") + "/apps/chat/api/v1/internal/notify-call-dismiss"
+	client := &http.Client{Timeout: 4 * time.Second}
+	resp, err := client.Post(endpoint, "application/json", bytes.NewReader(payload))
+	if err == nil && resp != nil {
+		_ = resp.Body.Close()
+	}
 }
 
 // notifyCoreCall уведомляет Core о звонке временно отключенному абоненту для отправки push
@@ -410,7 +588,32 @@ func (h *Hub) Run(stop <-chan struct{}) {
 			h.unregisterClientLocked(client)
 			userLeft := (len(h.userClients[client.userID]) == 0)
 			p := h.effectivePresenceLocked(client.userID)
+			var disconnectedCalls []*ActiveCall
+			if userLeft {
+				for key, ac := range h.activeCalls {
+					if ac.CallerID == client.userID {
+						delete(h.activeCalls, key)
+						if !ac.Connected {
+							disconnectedCalls = append(disconnectedCalls, ac)
+						}
+					}
+				}
+			}
 			h.mu.Unlock()
+
+			for _, ac := range disconnectedCalls {
+				h.SendDirect(ac.CalleeID, HubMessage{
+					Type:     "webrtc.signal",
+					ChatID:   ac.ChatID,
+					TopicID:  ac.TopicID,
+					TargetID: ac.CallerID,
+					Payload: map[string]any{
+						"type":   "cancel",
+						"reason": "canceled_by_caller",
+					},
+				})
+				h.finishMissedCall(ac, "caller_disconnected")
+			}
 
 			if userLeft {
 				h.BroadcastAll(HubMessage{
@@ -444,8 +647,15 @@ func (h *Hub) Run(stop <-chan struct{}) {
 		case ev := <-h.direct:
 			h.mu.RLock()
 			var deadClients []*Client
+			var excluded map[*Client]bool
+			if ev.excludeRoom != "" {
+				excluded = h.roomClients[ev.excludeRoom]
+			}
 			for client := range h.userClients[ev.targetUserID] {
 				if ev.exceptClient != nil && client == ev.exceptClient {
+					continue
+				}
+				if excluded != nil && excluded[client] {
 					continue
 				}
 				select {
@@ -501,6 +711,19 @@ func (h *Hub) SendDirect(targetUserID string, msg HubMessage) {
 	}
 	h.direct <- &directEvent{
 		targetUserID: targetUserID,
+		data:         data,
+	}
+}
+
+// SendDirectIfNotInRoom отправляет событие клиентам пользователя, которые не подписаны на указанную комнату
+func (h *Hub) SendDirectIfNotInRoom(targetUserID, excludeRoom string, msg HubMessage) {
+	data, err := json.Marshal(msg)
+	if err != nil {
+		return
+	}
+	h.direct <- &directEvent{
+		targetUserID: targetUserID,
+		excludeRoom:  excludeRoom,
 		data:         data,
 	}
 }
@@ -771,10 +994,11 @@ func (c *Client) readPump() {
 
 			if msg.TargetID != "" {
 				sigType, _ := msg.Payload["type"].(string)
-
-				// Если звонящий сбросил или отменил вызов
-				if sigType == "hangup" || sigType == "reject" || sigType == "cancel" {
-					c.hub.CancelPendingCall(c.userID, msg.TargetID)
+				isIceRestart := false
+				if msg.Payload != nil {
+					if ir, ok := msg.Payload["ice_restart"].(bool); ok {
+						isIceRestart = ir
+					}
 				}
 
 				// Если это ICE кандидат (или пачка кандидатов), а адресат еще ожидает пробуждения/подключения
@@ -785,7 +1009,22 @@ func (c *Client) readPump() {
 				}
 
 				// Если это исходящий вызов (offer)
-				if sigType == "offer" || sigType == "invite" {
+				if (sigType == "offer" || sigType == "invite") && !isIceRestart {
+					isVideo := false
+					var callID string
+					if msg.Payload != nil {
+						if iv, ok := msg.Payload["is_video"].(bool); ok {
+							isVideo = iv
+						}
+						if cid, ok := msg.Payload["call_id"].(string); ok {
+							callID = cid
+						}
+					}
+					callerName := c.userID
+					if c.claims != nil && c.claims.ActorName != "" {
+						callerName = c.claims.ActorName
+					}
+
 					p := c.hub.GetUserPresence(msg.TargetID)
 					if p.Status == "vacation" {
 						statusLabel := "Абонент в отпуске"
@@ -802,15 +1041,20 @@ func (c *Client) readPump() {
 								"reason": "user_vacation",
 							},
 						})
+						targetID := msg.TargetID
+						chatID := msg.ChatID
+						topicID := msg.TopicID
+						callerID := c.userID
+						go func() {
+							ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+							defer cancel()
+							c.hub.RecordMissedCall(ctx, callID, callerID, callerName, targetID, chatID, topicID, isVideo, "user_vacation")
+						}()
 						continue
 					}
 
-					isVideo := false
-					if msg.Payload != nil {
-						if iv, ok := msg.Payload["is_video"].(bool); ok {
-							isVideo = iv
-						}
-					}
+					ac := c.hub.StartActiveCall(c.userID, callerName, msg.TargetID, msg.ChatID, msg.TopicID, isVideo, callID)
+
 					// Всегда оповещаем Core для отправки push на мобильные устройства абонента
 					// (для мультидевайсного вызова, даже если один клиент активен на десктопе)
 					go c.hub.notifyCoreCall(c.userID, msg.TargetID, msg.ChatID, isVideo)
@@ -822,6 +1066,9 @@ func (c *Client) readPump() {
 						topicID := msg.TopicID
 
 						c.hub.CreatePendingCall(c.userID, targetID, chatID, topicID, msg.Payload, 35*time.Second, func() {
+							if missed, ok := c.hub.ConsumeCallIfMissed(ac.CallerID, ac.CalleeID); ok {
+								c.hub.finishMissedCall(missed, "call_timeout")
+							}
 							// По истечении 35 секунд без ответа сообщаем вызывающему абоненту
 							c.sendDirect(HubMessage{
 								Type:     "webrtc.signal",
@@ -851,6 +1098,9 @@ func (c *Client) readPump() {
 				}
 
 				if sigType == "answer" {
+					c.hub.CancelPendingCall(msg.TargetID, c.userID)
+					c.hub.MarkActiveCallConnected(c.userID, msg.TargetID)
+					go c.hub.notifyCoreCallDismiss(c.userID, msg.TargetID, msg.ChatID, "answered_elsewhere")
 					c.hub.SendDirect(msg.TargetID, HubMessage{
 						Type:     "webrtc.signal",
 						ChatID:   msg.ChatID,
@@ -871,7 +1121,11 @@ func (c *Client) readPump() {
 				}
 
 				if sigType == "reject" || sigType == "rejected" {
+					c.hub.CancelPendingCall(msg.TargetID, c.userID)
 					c.hub.CancelPendingCall(c.userID, msg.TargetID)
+					if missed, ok := c.hub.ConsumeCallIfMissed(c.userID, msg.TargetID); ok {
+						c.hub.finishMissedCall(missed, "rejected")
+					}
 					c.hub.SendDirect(msg.TargetID, HubMessage{
 						Type:     "webrtc.signal",
 						ChatID:   msg.ChatID,
@@ -893,6 +1147,10 @@ func (c *Client) readPump() {
 
 				if sigType == "hangup" || sigType == "cancel" {
 					c.hub.CancelPendingCall(c.userID, msg.TargetID)
+					c.hub.CancelPendingCall(msg.TargetID, c.userID)
+					if missed, ok := c.hub.ConsumeCallIfMissed(c.userID, msg.TargetID); ok {
+						c.hub.finishMissedCall(missed, "canceled_by_caller")
+					}
 					c.hub.SendDirect(msg.TargetID, HubMessage{
 						Type:     "webrtc.signal",
 						ChatID:   msg.ChatID,
@@ -916,6 +1174,9 @@ func (c *Client) readPump() {
 					// другие устройства могут быть свободны и звонить
 					if c.hub.UserClientCount(c.userID) > 1 {
 						continue
+					}
+					if missed, ok := c.hub.ConsumeCallIfMissed(c.userID, msg.TargetID); ok {
+						c.hub.finishMissedCall(missed, "busy")
 					}
 				}
 

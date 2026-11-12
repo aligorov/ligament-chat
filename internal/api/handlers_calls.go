@@ -106,12 +106,22 @@ func (s *Server) handleCallStatus(w http.ResponseWriter, r *http.Request) {
 
 	isEnding := req.Status == "ended" || req.Status == "rejected" || req.Status == "missed"
 	wasAlreadyEnded := call.Status == "ended" || call.Status == "rejected" || call.Status == "missed"
-	if isEnding && !wasAlreadyEnded && call.IsRecorded {
-		go func() {
-			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			s.notifyCoreCallEnded(bgCtx, callID, req.Status)
-		}()
+	if isEnding && !wasAlreadyEnded {
+		if (req.Status == "missed" || req.Status == "rejected") && s.hub != nil {
+			go s.hub.notifyCoreCallDismiss(call.CalleeUserID, call.CallerUserID, call.ChatID.String(), req.Status)
+			go func() {
+				bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				s.hub.RecordMissedCall(bgCtx, callID.String(), call.CallerUserID, "", call.CalleeUserID, call.ChatID.String(), 0, false, req.Status)
+			}()
+		}
+		if call.IsRecorded {
+			go func() {
+				bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				s.notifyCoreCallEnded(bgCtx, callID, req.Status)
+			}()
+		}
 	}
 
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
