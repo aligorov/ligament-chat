@@ -157,3 +157,22 @@ func TestPendingCallLogic(t *testing.T) {
 		t.Fatalf("cancelled call timeout should not have fired")
 	}
 }
+
+func TestPendingCall_SecondCallerGetsBusy(t *testing.T) {
+	hub := NewHub()
+	if !hub.CreatePendingCall("alice", "bob", "chat1", 0, map[string]any{"type": "offer"}, time.Second, nil) {
+		t.Fatalf("first caller must be accepted")
+	}
+	if hub.CreatePendingCall("carol", "bob", "chat2", 0, map[string]any{"type": "offer"}, time.Second, nil) {
+		t.Fatalf("second caller must be rejected while bob is ringing")
+	}
+	// Повторный offer того же звонящего заменяет буфер
+	if !hub.CreatePendingCall("alice", "bob", "chat1", 0, map[string]any{"type": "offer", "v": 2}, time.Second, nil) {
+		t.Fatalf("re-offer from the same caller must be accepted")
+	}
+	hub.mu.RLock()
+	defer hub.mu.RUnlock()
+	if hub.pendingCalls["bob"].CallerID != "alice" {
+		t.Fatalf("pending call must still belong to alice")
+	}
+}

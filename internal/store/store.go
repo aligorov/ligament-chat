@@ -544,32 +544,60 @@ func (s *Store) UpdateTopic(ctx context.Context, chatID uuid.UUID, topicID int64
 }
 
 // DeleteTopic удаляет топик и все связанные с ним сообщения и отметки прочтения.
-func (s *Store) DeleteTopic(ctx context.Context, chatID uuid.UUID, topicID int64) error {
+// Возвращает пути файлов вложений удалённого топика для очистки диска.
+func (s *Store) DeleteTopic(ctx context.Context, chatID uuid.UUID, topicID int64) ([]string, error) {
 	topic, err := s.GetTopic(ctx, chatID, topicID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if topic.IsGeneral {
-		return errors.New("cannot_delete_general_topic")
+		return nil, errors.New("cannot_delete_general_topic")
 	}
 
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
+	paths, err := deleteAttachmentsTx(ctx, tx, `
+		DELETE FROM attachments
+		WHERE chat_id = $1 AND message_id IN (SELECT id FROM messages WHERE chat_id = $1 AND topic_id = $2)
+		RETURNING storage_path`, chatID, topicID)
+	if err != nil {
+		return nil, err
+	}
 	if _, err := tx.Exec(ctx, `DELETE FROM messages WHERE chat_id = $1 AND topic_id = $2`, chatID, topicID); err != nil {
-		return fmt.Errorf("delete topic messages: %w", err)
+		return nil, fmt.Errorf("delete topic messages: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM topic_participants WHERE chat_id = $1 AND topic_id = $2`, chatID, topicID); err != nil {
-		return fmt.Errorf("delete topic participants: %w", err)
+		return nil, fmt.Errorf("delete topic participants: %w", err)
 	}
 	if _, err := tx.Exec(ctx, `DELETE FROM chat_topics WHERE chat_id = $1 AND id = $2`, chatID, topicID); err != nil {
-		return fmt.Errorf("delete chat topic: %w", err)
+		return nil, fmt.Errorf("delete chat topic: %w", err)
 	}
 
-	return tx.Commit(ctx)
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return paths, nil
+}
+
+func deleteAttachmentsTx(ctx context.Context, tx pgx.Tx, query string, args ...any) ([]string, error) {
+	rows, err := tx.Query(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("delete attachments: %w", err)
+	}
+	defer rows.Close()
+	var paths []string
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err != nil {
+			return nil, err
+		}
+		paths = append(paths, p)
+	}
+	return paths, rows.Err()
 }
 
 // SendMessage сохраняет сообщение в чат с монотонным ID и поддержкой идемпотентности.
@@ -791,7 +819,8 @@ func (s *Store) GetMessage(ctx context.Context, messageID int64) (*Message, erro
 }
 
 // DeleteMessage удаляет сообщение: для всех (soft delete) или только у себя (message_deletions)
-func (s *Store) DeleteMessage(ctx context.Context, chatID uuid.UUID, messageID int64, userID string, forEveryone bool, isAdminOrMod bool) (*Message, error) {
+// При удалении «для всех» вложения удаляются из БД, их пути на диске возвращаются вызывающему.
+func (s *Store) DeleteMessage(ctx context.Context, chatID uuid.UUID, messageID int64, userID string, forEveryone bool, isAdminOrMod bool) (*Message, []string, error) {
 	var msg Message
 	err := s.pool.QueryRow(ctx, `
 		SELECT id, chat_id, topic_id, sender_id, sender_name, body, deleted_at
@@ -800,23 +829,35 @@ func (s *Store) DeleteMessage(ctx context.Context, chatID uuid.UUID, messageID i
 	`, messageID, chatID).Scan(&msg.ID, &msg.ChatID, &msg.TopicID, &msg.SenderID, &msg.SenderName, &msg.Body, &msg.DeletedAt)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, ErrMessageNotFound
+			return nil, nil, ErrMessageNotFound
 		}
-		return nil, fmt.Errorf("store: get message for delete: %w", err)
+		return nil, nil, fmt.Errorf("store: get message for delete: %w", err)
 	}
 
 	if forEveryone {
 		if msg.SenderID != userID && !isAdminOrMod {
-			return nil, ErrForbidden
+			return nil, nil, ErrForbidden
 		}
-		_, err = s.pool.Exec(ctx, `
+		tx, err := s.pool.Begin(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer func() { _ = tx.Rollback(ctx) }()
+		if _, err := tx.Exec(ctx, `
 			UPDATE messages
 			SET deleted_at = NOW()
 			WHERE id = $1 AND chat_id = $2
-		`, messageID, chatID)
-		if err != nil {
-			return nil, fmt.Errorf("store: soft delete message: %w", err)
+		`, messageID, chatID); err != nil {
+			return nil, nil, fmt.Errorf("store: soft delete message: %w", err)
 		}
+		paths, err := deleteAttachmentsTx(ctx, tx, `DELETE FROM attachments WHERE message_id = $1 AND chat_id = $2 RETURNING storage_path`, messageID, chatID)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := tx.Commit(ctx); err != nil {
+			return nil, nil, err
+		}
+		return &msg, paths, nil
 	} else {
 		_, err = s.pool.Exec(ctx, `
 			INSERT INTO message_deletions (user_id, message_id, chat_id, deleted_at)
@@ -824,11 +865,11 @@ func (s *Store) DeleteMessage(ctx context.Context, chatID uuid.UUID, messageID i
 			ON CONFLICT (user_id, message_id) DO NOTHING
 		`, userID, messageID, chatID)
 		if err != nil {
-			return nil, fmt.Errorf("store: insert message deletion: %w", err)
+			return nil, nil, fmt.Errorf("store: insert message deletion: %w", err)
 		}
 	}
 
-	return &msg, nil
+	return &msg, nil, nil
 }
 
 // EditMessage редактирует текст сообщения (только автор)
@@ -1032,7 +1073,9 @@ func (s *Store) GetAttachment(ctx context.Context, id uuid.UUID) (*Attachment, e
 	var a Attachment
 	err := s.pool.QueryRow(ctx, `
 		SELECT id, message_id, chat_id, file_name, file_size, content_type, storage_path, sha256_hex, created_at
-		FROM attachments WHERE id = $1
+		FROM attachments a
+		WHERE a.id = $1
+		  AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.id = a.message_id AND m.deleted_at IS NOT NULL)
 	`, id).Scan(&a.ID, &a.MessageID, &a.ChatID, &a.FileName, &a.FileSize, &a.ContentType, &a.StoragePath, &a.SHA256Hex, &a.CreatedAt)
 	if err != nil {
 		return nil, err
@@ -1202,12 +1245,7 @@ func (s *Store) ListMissedMessagesForUser(ctx context.Context, userID string, gr
 				}
 			}
 			for i := range msgs {
-				if attList, ok := attsByMsg[msgs[i].ID]; ok {
-					if msgs[i].Metadata == nil {
-						msgs[i].Metadata = make(map[string]any)
-					}
-					msgs[i].Metadata["attachments"] = attList
-				}
+				msgs[i].Attachments = attsByMsg[msgs[i].ID]
 			}
 		}
 	}

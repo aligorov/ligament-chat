@@ -307,3 +307,65 @@ func TestHubWebRTCSignal_IceRestartAndRoomDirect(t *testing.T) {
 		t.Fatalf("expected exactly 1 notify-call (ice_restart must not trigger ring push), got %d (%v)", notifyCallCount, corePaths)
 	}
 }
+
+// Телефон абонента, проснувшийся от push, получает offer и ранние ICE, даже если
+// у абонента уже открыт десктоп; буфер живёт до answer.
+func TestHubWebRTCSignal_LateDeviceGetsOffer(t *testing.T) {
+	hub := NewHub()
+	stop := make(chan struct{})
+	go hub.Run(stop)
+	defer close(stop)
+
+	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		user := r.URL.Query().Get("user")
+		client := &Client{
+			hub:    hub,
+			claims: &contract.ChatClaims{Username: user, ActorName: user},
+			conn:   conn,
+			userID: user,
+			send:   make(chan []byte, 64),
+			rooms:  make(map[string]bool),
+		}
+		hub.register <- client
+		go client.writePump()
+		client.readPump()
+	}))
+	defer wsSrv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(wsSrv.URL, "http")
+	alice := dialTestWSClient(t, wsURL, "alice", "alice")
+	_ = dialTestWSClient(t, wsURL, "bob", "bob") // десктоп онлайн
+	time.Sleep(60 * time.Millisecond)
+
+	_ = alice.WriteJSON(HubMessage{Type: "webrtc.signal", ChatID: "room-1", TargetID: "bob",
+		Payload: map[string]any{"type": "offer", "call_id": "c-1", "sdp": "x"}})
+	_ = alice.WriteJSON(HubMessage{Type: "webrtc.signal", ChatID: "room-1", TargetID: "bob",
+		Payload: map[string]any{"type": "candidate", "candidate": "c"}})
+	time.Sleep(60 * time.Millisecond)
+
+	phone := dialTestWSClient(t, wsURL, "bob", "bob")
+	_ = phone.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	gotOffer, gotCand := false, false
+	for i := 0; i < 10 && !(gotOffer && gotCand); i++ {
+		var m HubMessage
+		if err := phone.ReadJSON(&m); err != nil {
+			break
+		}
+		if m.Type != "webrtc.signal" {
+			continue
+		}
+		switch m.Payload["type"] {
+		case "offer":
+			gotOffer = true
+		case "candidate":
+			gotCand = true
+		}
+	}
+	if !gotOffer || !gotCand {
+		t.Fatalf("late device must receive buffered offer and candidate, offer=%v cand=%v", gotOffer, gotCand)
+	}
+}

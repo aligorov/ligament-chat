@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -202,6 +205,10 @@ func (s *Server) handleDeleteChat(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed_to_delete_chat"})
 		return
+	}
+	// Строки вложений удалены каскадно, удаляем и файлы чата с диска
+	if err := os.RemoveAll(filepath.Join(s.dataDir, "attachments", chatID.String())); err != nil {
+		slog.Warn("chat: attachments dir cleanup failed", "err", err, "chat_id", chatID)
 	}
 
 	writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
@@ -441,9 +448,13 @@ func (s *Server) handleDeleteTopic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.st.DeleteTopic(r.Context(), chatID, topicID); err != nil {
+	paths, err := s.st.DeleteTopic(r.Context(), chatID, topicID)
+	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed_to_delete_topic"})
 		return
+	}
+	for _, p := range paths {
+		_ = os.Remove(p)
 	}
 
 	s.hub.BroadcastToRoom("chat:"+chatID.String(), HubMessage{
@@ -738,7 +749,7 @@ func (s *Server) handleDeleteMessage(w http.ResponseWriter, r *http.Request) {
 
 	isAdminOrMod := (role == store.MemberRoleAdmin || role == store.MemberRoleModerator || claims.Role == "admin" || claims.Role == "superadmin")
 
-	deletedMsg, dErr := s.st.DeleteMessage(r.Context(), chatID, msgID, userID, forEveryone, isAdminOrMod)
+	deletedMsg, attPaths, dErr := s.st.DeleteMessage(r.Context(), chatID, msgID, userID, forEveryone, isAdminOrMod)
 	if dErr != nil {
 		if errors.Is(dErr, store.ErrForbidden) {
 			writeJSON(w, http.StatusForbidden, map[string]string{
@@ -753,6 +764,9 @@ func (s *Server) handleDeleteMessage(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed_to_delete_message"})
 		return
+	}
+	for _, p := range attPaths {
+		_ = os.Remove(p)
 	}
 
 	if forEveryone {

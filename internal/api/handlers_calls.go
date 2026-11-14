@@ -81,7 +81,7 @@ func (s *Server) handleCallStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	call, err := s.st.GetCallSession(r.Context(), callID)
+	call, err := s.loadCallSession(r.Context(), callID)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "call_not_found"})
 		return
@@ -145,7 +145,7 @@ func (s *Server) handleToggleRecording(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	call, err := s.st.GetCallSession(r.Context(), callID)
+	call, err := s.loadCallSession(r.Context(), callID)
 	if err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "call_not_found"})
 		return
@@ -190,11 +190,9 @@ func (s *Server) handleToggleRecording(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		go func() {
-			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			s.notifyCoreCallStarted(bgCtx, callID, call.CallerUserID, callerDisplay, call.CalleeUserID, targetDisplay, call.ChatID.String(), req.IsVideo)
-		}()
+		notifyCtx, notifyCancel := context.WithTimeout(r.Context(), 3*time.Second)
+		s.notifyCoreCallStarted(notifyCtx, callID, call.CallerUserID, callerDisplay, call.CalleeUserID, targetDisplay, call.ChatID.String(), req.IsVideo)
+		notifyCancel()
 
 		if s.hub != nil {
 			recMsg := HubMessage{
@@ -304,4 +302,35 @@ func (s *Server) notifyCoreCallEnded(ctx context.Context, callID uuid.UUID, reas
 	if err == nil && resp != nil {
 		_ = resp.Body.Close()
 	}
+}
+
+// loadCallSession возвращает сессию звонка из БД. P2P-звонки идут через WS-сигналинг
+// (webrtc.signal) и живут в памяти хаба — такие фиксируются в БД при первом обращении.
+func (s *Server) loadCallSession(ctx context.Context, callID uuid.UUID) (*store.CallSession, error) {
+	call, err := s.st.GetCallSession(ctx, callID)
+	if err == nil || s.hub == nil {
+		return call, err
+	}
+	ac, ok := s.hub.ActiveCallByID(callID.String())
+	if !ok {
+		return nil, err
+	}
+	chatUUID, _ := uuid.Parse(ac.ChatID)
+	if chatUUID == uuid.Nil && ac.CallerID != "" && ac.CalleeID != "" && s.st != nil {
+		if directChat, dcErr := s.st.GetOrCreateDirectChat(ctx, ac.CallerID, ac.CalleeID, ac.CallerName, ""); dcErr == nil && directChat != nil {
+			chatUUID = directChat.ID
+		}
+	}
+	created := &store.CallSession{
+		ID:           callID,
+		ChatID:       chatUUID,
+		CallerUserID: ac.CallerID,
+		CalleeUserID: ac.CalleeID,
+		Status:       "active",
+	}
+	if cErr := s.st.CreateCallSession(ctx, created); cErr != nil {
+		// Второй участник мог создать сессию параллельно
+		return s.st.GetCallSession(ctx, callID)
+	}
+	return created, nil
 }

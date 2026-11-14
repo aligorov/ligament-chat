@@ -34,7 +34,7 @@ var upgrader = websocket.Upgrader{
 
 // HubMessage представляет сообщение WebSocket протокола
 type HubMessage struct {
-	Type     string         `json:"type"`                // chat.message, chat.read, chat.typing, webrtc.signal, call.invite, etc.
+	Type     string         `json:"type"` // chat.message, chat.read, chat.typing, webrtc.signal, call.invite, etc.
 	ChatID   string         `json:"chat_id,omitempty"`
 	TopicID  int64          `json:"topic_id,omitempty"`
 	TargetID string         `json:"target_id,omitempty"` // callee / target user ID
@@ -42,14 +42,14 @@ type HubMessage struct {
 }
 
 type Client struct {
-	hub      *Hub
-	st       *store.Store
-	claims   *contract.ChatClaims
-	conn     *websocket.Conn
-	userID   string
-	send     chan []byte
-	rooms    map[string]bool
-	roomsMu  sync.RWMutex
+	hub     *Hub
+	st      *store.Store
+	claims  *contract.ChatClaims
+	conn    *websocket.Conn
+	userID  string
+	send    chan []byte
+	rooms   map[string]bool
+	roomsMu sync.RWMutex
 }
 
 type Hub struct {
@@ -188,14 +188,21 @@ func (h *Hub) EvictUser(userID string) {
 	}
 }
 
-// CreatePendingCall ставит звонок в буфер ожидания пробуждения абонента
-func (h *Hub) CreatePendingCall(callerID, targetID, chatID string, topicID int64, payload map[string]any, ttl time.Duration, onTimeout func()) {
+// CreatePendingCall ставит звонок в буфер звонкового окна абонента (для всех его устройств,
+// включая те, что проснутся от push позже). Возвращает false, если абоненту уже звонит
+// другой пользователь — новый вызов должен получить busy, а не перезаписать текущий.
+func (h *Hub) CreatePendingCall(callerID, targetID, chatID string, topicID int64, payload map[string]any, ttl time.Duration, onTimeout func()) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 
-	// Гасим предыдущий таймер, если для этого адресата уже был ожидающий вызов
-	if old, exists := h.pendingCalls[targetID]; exists && old.Timer != nil {
-		old.Timer.Stop()
+	if old, exists := h.pendingCalls[targetID]; exists {
+		if old.CallerID != callerID && time.Now().Before(old.ExpiresAt) {
+			return false
+		}
+		// Повторный offer того же звонящего заменяет предыдущий
+		if old.Timer != nil {
+			old.Timer.Stop()
+		}
 	}
 
 	pc := &PendingCall{
@@ -222,6 +229,7 @@ func (h *Hub) CreatePendingCall(callerID, targetID, chatID string, topicID int64
 	})
 
 	h.pendingCalls[targetID] = pc
+	return true
 }
 
 // CancelPendingCall отменяет ожидающий вызов между звонящим и адресатом
@@ -276,6 +284,18 @@ func (h *Hub) StartActiveCall(callerID, callerName, calleeID, chatID string, top
 	h.activeCalls[callPairKey(callerID, calleeID)] = ac
 	h.mu.Unlock()
 	return ac
+}
+
+// ActiveCallByID возвращает копию отслеживаемого P2P-звонка по его call_id
+func (h *Hub) ActiveCallByID(callID string) (ActiveCall, bool) {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+	for _, ac := range h.activeCalls {
+		if ac.CallID == callID {
+			return *ac, true
+		}
+	}
+	return ActiveCall{}, false
 }
 
 // MarkActiveCallConnected отмечает, что абонент ответил на звонок
@@ -409,8 +429,9 @@ func (h *Hub) notifyCoreCallDismiss(targetUser, callerID, chatID, reason string)
 	}
 }
 
-// notifyCoreCall уведомляет Core о звонке временно отключенному абоненту для отправки push
-func (h *Hub) notifyCoreCall(callerID, targetID, chatID string, isVideo bool) {
+// notifyCoreCall уведомляет Core о звонке временно отключенному абоненту для отправки push.
+// call_id сквозной: клиент регистрирует в CallKit тот же UUID, что придёт в WebRTC offer.
+func (h *Hub) notifyCoreCall(callerID, targetID, chatID, callID string, isVideo bool) {
 	h.mu.RLock()
 	coreURL := h.coreURL
 	h.mu.RUnlock()
@@ -422,6 +443,7 @@ func (h *Hub) notifyCoreCall(callerID, targetID, chatID string, isVideo bool) {
 		"caller":      callerID,
 		"target_user": targetID,
 		"chat_id":     chatID,
+		"call_id":     callID,
 		"is_video":    isVideo,
 	})
 	if err != nil {
@@ -542,13 +564,17 @@ func (h *Hub) Run(stop <-chan struct{}) {
 			firstConnect := (prevCount == 0)
 			p := h.effectivePresenceLocked(client.userID)
 
-			// Проверяем наличие отложенного входящего вызова для подключившегося абонента
+			// Если абоненту сейчас звонят, досылаем offer и ранние ICE новому устройству
+			// (проснулось от push). Звонок остаётся в буфере до answer/reject/таймаута,
+			// чтобы его получили и другие устройства абонента.
 			var pending *PendingCall
 			if pc, ok := h.pendingCalls[client.userID]; ok && time.Now().Before(pc.ExpiresAt) {
-				pending = pc
-				delete(h.pendingCalls, client.userID)
-				if pc.Timer != nil {
-					pc.Timer.Stop()
+				pending = &PendingCall{
+					CallerID:   pc.CallerID,
+					ChatID:     pc.ChatID,
+					TopicID:    pc.TopicID,
+					Payload:    pc.Payload,
+					Candidates: append([]map[string]any(nil), pc.Candidates...),
 				}
 			}
 			h.mu.Unlock()
@@ -602,7 +628,9 @@ func (h *Hub) Run(stop <-chan struct{}) {
 			h.mu.Unlock()
 
 			for _, ac := range disconnectedCalls {
-				h.SendDirect(ac.CalleeID, HubMessage{
+				// Run — единственный читатель h.direct: доставляем синхронно, без записи в канал,
+				// иначе при заполненном буфере хаб заблокирует сам себя.
+				if data, err := json.Marshal(HubMessage{
 					Type:     "webrtc.signal",
 					ChatID:   ac.ChatID,
 					TopicID:  ac.TopicID,
@@ -611,7 +639,10 @@ func (h *Hub) Run(stop <-chan struct{}) {
 						"type":   "cancel",
 						"reason": "canceled_by_caller",
 					},
-				})
+				}); err == nil {
+					h.deliverDirect(&directEvent{targetUserID: ac.CalleeID, data: data})
+				}
+				h.CancelPendingCall(ac.CallerID, ac.CalleeID)
 				h.finishMissedCall(ac, "caller_disconnected")
 			}
 
@@ -645,36 +676,42 @@ func (h *Hub) Run(stop <-chan struct{}) {
 			}
 
 		case ev := <-h.direct:
-			h.mu.RLock()
-			var deadClients []*Client
-			var excluded map[*Client]bool
-			if ev.excludeRoom != "" {
-				excluded = h.roomClients[ev.excludeRoom]
-			}
-			for client := range h.userClients[ev.targetUserID] {
-				if ev.exceptClient != nil && client == ev.exceptClient {
-					continue
-				}
-				if excluded != nil && excluded[client] {
-					continue
-				}
-				select {
-				case client.send <- ev.data:
-				default:
-					deadClients = append(deadClients, client)
-				}
-			}
-			h.mu.RUnlock()
-
-			if len(deadClients) > 0 {
-				h.mu.Lock()
-				for _, client := range deadClients {
-					h.unregisterClientLocked(client)
-				}
-				h.mu.Unlock()
-			}
+			h.deliverDirect(ev)
 		}
 	}
+}
+
+// deliverDirect раздаёт событие клиентам пользователя. Вызывается только из Run.
+func (h *Hub) deliverDirect(ev *directEvent) {
+	h.mu.RLock()
+	var deadClients []*Client
+	var excluded map[*Client]bool
+	if ev.excludeRoom != "" {
+		excluded = h.roomClients[ev.excludeRoom]
+	}
+	for client := range h.userClients[ev.targetUserID] {
+		if ev.exceptClient != nil && client == ev.exceptClient {
+			continue
+		}
+		if excluded != nil && excluded[client] {
+			continue
+		}
+		select {
+		case client.send <- ev.data:
+		default:
+			deadClients = append(deadClients, client)
+		}
+	}
+	h.mu.RUnlock()
+
+	if len(deadClients) == 0 {
+		return
+	}
+	h.mu.Lock()
+	for _, client := range deadClients {
+		h.unregisterClientLocked(client)
+	}
+	h.mu.Unlock()
 }
 
 // BroadcastToRoom отправляет событие всем подписчикам комнаты (чата или топика)
@@ -1001,11 +1038,10 @@ func (c *Client) readPump() {
 					}
 				}
 
-				// Если это ICE кандидат (или пачка кандидатов), а адресат еще ожидает пробуждения/подключения
+				// ICE кандидаты буферизуем для устройств абонента, которые ещё проснутся от push,
+				// и одновременно доставляем уже подключённым устройствам.
 				if sigType == "candidate" || sigType == "candidates" {
-					if c.hub.AddPendingCallCandidate(c.userID, msg.TargetID, msg.Payload) {
-						continue
-					}
+					c.hub.AddPendingCallCandidate(c.userID, msg.TargetID, msg.Payload)
 				}
 
 				// Если это исходящий вызов (offer)
@@ -1016,8 +1052,14 @@ func (c *Client) readPump() {
 						if iv, ok := msg.Payload["is_video"].(bool); ok {
 							isVideo = iv
 						}
-						if cid, ok := msg.Payload["call_id"].(string); ok {
+						if cid, ok := msg.Payload["call_id"].(string); ok && cid != "" {
 							callID = cid
+						}
+					}
+					if callID == "" {
+						callID = uuid.NewString()
+						if msg.Payload != nil {
+							msg.Payload["call_id"] = callID
 						}
 					}
 					callerName := c.userID
@@ -1053,41 +1095,63 @@ func (c *Client) readPump() {
 						continue
 					}
 
-					ac := c.hub.StartActiveCall(c.userID, callerName, msg.TargetID, msg.ChatID, msg.TopicID, isVideo, callID)
+					// Звонковое окно 35 секунд (как в TG) действует для всех устройств абонента:
+					// онлайн-десктоп получает offer сразу, телефон — после пробуждения от push.
+					targetID := msg.TargetID
+					chatID := msg.ChatID
+					topicID := msg.TopicID
+					callerID := c.userID
+					accepted := c.hub.CreatePendingCall(callerID, targetID, chatID, topicID, msg.Payload, 35*time.Second, func() {
+						if missed, ok := c.hub.ConsumeCallIfMissed(callerID, targetID); ok {
+							c.hub.finishMissedCall(missed, "call_timeout")
+						}
+						c.sendDirect(HubMessage{
+							Type:     "webrtc.signal",
+							ChatID:   chatID,
+							TopicID:  topicID,
+							TargetID: targetID,
+							Payload: map[string]any{
+								"type":   "offline",
+								"status": "Абонент не ответил (таймаут)",
+								"reason": "call_timeout",
+							},
+						})
+						// Гасим звонок на всех устройствах абонента
+						c.hub.SendDirect(targetID, HubMessage{
+							Type:     "webrtc.signal",
+							ChatID:   chatID,
+							TopicID:  topicID,
+							TargetID: callerID,
+							Payload: map[string]any{
+								"type":   "cancel",
+								"reason": "call_timeout",
+							},
+						})
+					})
+					if !accepted {
+						// Абоненту уже звонит другой пользователь: не перебиваем его вызов
+						c.sendDirect(HubMessage{
+							Type:     "webrtc.signal",
+							ChatID:   chatID,
+							TopicID:  topicID,
+							TargetID: targetID,
+							Payload:  map[string]any{"type": "busy"},
+						})
+						continue
+					}
+
+					c.hub.StartActiveCall(callerID, callerName, targetID, chatID, topicID, isVideo, callID)
 
 					// Всегда оповещаем Core для отправки push на мобильные устройства абонента
 					// (для мультидевайсного вызова, даже если один клиент активен на десктопе)
-					go c.hub.notifyCoreCall(c.userID, msg.TargetID, msg.ChatID, isVideo)
+					go c.hub.notifyCoreCall(callerID, targetID, chatID, callID, isVideo)
 
-					if !c.hub.IsUserOnline(msg.TargetID) {
-						// Ставим звонок в буфер ожидания пробуждения (35 секунд звонкового окна, как в TG)
-						targetID := msg.TargetID
-						chatID := msg.ChatID
-						topicID := msg.TopicID
-
-						c.hub.CreatePendingCall(c.userID, targetID, chatID, topicID, msg.Payload, 35*time.Second, func() {
-							if missed, ok := c.hub.ConsumeCallIfMissed(ac.CallerID, ac.CalleeID); ok {
-								c.hub.finishMissedCall(missed, "call_timeout")
-							}
-							// По истечении 35 секунд без ответа сообщаем вызывающему абоненту
-							c.sendDirect(HubMessage{
-								Type:     "webrtc.signal",
-								ChatID:   chatID,
-								TopicID:  topicID,
-								TargetID: targetID,
-								Payload: map[string]any{
-									"type":   "offline",
-									"status": "Абонент не ответил (таймаут)",
-									"reason": "call_timeout",
-								},
-							})
-						})
-
+					if !c.hub.IsUserOnline(targetID) {
 						// Отправляем звонящему статус ringing (звучат длинные гудки)
 						c.sendDirect(HubMessage{
 							Type:     "webrtc.signal",
-							ChatID:   msg.ChatID,
-							TargetID: msg.TargetID,
+							ChatID:   chatID,
+							TargetID: targetID,
 							Payload: map[string]any{
 								"type":   "ringing",
 								"status": "Вызов абонента...",
@@ -1178,6 +1242,7 @@ func (c *Client) readPump() {
 					if missed, ok := c.hub.ConsumeCallIfMissed(c.userID, msg.TargetID); ok {
 						c.hub.finishMissedCall(missed, "busy")
 					}
+					c.hub.CancelPendingCall(msg.TargetID, c.userID)
 				}
 
 				c.hub.SendDirect(msg.TargetID, HubMessage{
@@ -1290,9 +1355,11 @@ func (s *Server) handleWS(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			for _, m := range missed {
-				b, err := json.Marshal(map[string]any{
-					"type": "chat.message",
-					"payload": map[string]any{
+				b, err := json.Marshal(HubMessage{
+					Type:    "chat.message",
+					ChatID:  m.ChatID.String(),
+					TopicID: m.TopicID,
+					Payload: map[string]any{
 						"message":  m,
 						"gap_sync": true,
 					},
