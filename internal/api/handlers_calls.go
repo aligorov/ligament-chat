@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/aligorov/ligament-chat/internal/store"
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 )
 
 type startCallReq struct {
@@ -99,14 +101,26 @@ func (s *Server) handleCallStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := s.st.UpdateCallSession(r.Context(), callID, req.Status, call.IsRecorded, call.RecorderSessionID); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed_to_update_call"})
-		return
-	}
-
 	isEnding := req.Status == "ended" || req.Status == "rejected" || req.Status == "missed"
-	wasAlreadyEnded := call.Status == "ended" || call.Status == "rejected" || call.Status == "missed"
-	if isEnding && !wasAlreadyEnded {
+	if !isEnding {
+		if err := s.st.UpdateCallStatus(r.Context(), callID, req.Status); err != nil {
+			if errors.Is(err, store.ErrCallEnded) {
+				writeJSON(w, http.StatusConflict, map[string]string{"error": "call_already_ended"})
+				return
+			}
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed_to_update_call"})
+			return
+		}
+	} else {
+		changed, recordingID, err := s.st.FinishCallSession(r.Context(), callID, req.Status)
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed_to_update_call"})
+			return
+		}
+		if !changed {
+			writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+			return
+		}
 		if (req.Status == "missed" || req.Status == "rejected") && s.hub != nil {
 			go s.hub.notifyCoreCallDismiss(call.CalleeUserID, call.CallerUserID, call.ChatID.String(), req.Status)
 			go func() {
@@ -115,11 +129,11 @@ func (s *Server) handleCallStatus(w http.ResponseWriter, r *http.Request) {
 				s.hub.RecordMissedCall(bgCtx, callID.String(), call.CallerUserID, "", call.CalleeUserID, call.ChatID.String(), 0, false, req.Status)
 			}()
 		}
-		if call.IsRecorded {
+		if recordingID != nil {
 			go func() {
 				bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				defer cancel()
-				s.notifyCoreCallEnded(bgCtx, callID, req.Status)
+				notifyCoreCallEnded(bgCtx, s.st, s.coreURL, callID, *recordingID, req.Status)
 			}()
 		}
 	}
@@ -168,18 +182,17 @@ func (s *Server) handleToggleRecording(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	status := call.Status
-	if status == "" {
-		status = "active"
+	recID, err := s.st.SetCallRecording(r.Context(), callID, req.Record)
+	if errors.Is(err, store.ErrCallEnded) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "call_not_active"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed_to_update_recording_state"})
+		return
 	}
 
 	if req.Record {
-		recID := callID
-		if err := s.st.UpdateCallSession(r.Context(), callID, status, true, &recID); err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed_to_update_recording_state"})
-			return
-		}
-
 		callerDisplay := call.CallerUserID
 		targetDisplay := call.CalleeUserID
 		if claims != nil && claims.ActorName != "" {
@@ -191,7 +204,7 @@ func (s *Server) handleToggleRecording(w http.ResponseWriter, r *http.Request) {
 		}
 
 		notifyCtx, notifyCancel := context.WithTimeout(r.Context(), 3*time.Second)
-		s.notifyCoreCallStarted(notifyCtx, callID, call.CallerUserID, callerDisplay, call.CalleeUserID, targetDisplay, call.ChatID.String(), req.IsVideo)
+		s.notifyCoreCallStarted(notifyCtx, callID, *recID, call.CallerUserID, callerDisplay, call.CalleeUserID, targetDisplay, call.ChatID.String(), req.IsVideo)
 		notifyCancel()
 
 		if s.hub != nil {
@@ -217,17 +230,11 @@ func (s *Server) handleToggleRecording(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// req.Record == false
-	if err := s.st.UpdateCallSession(r.Context(), callID, status, false, nil); err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed_to_update_recording_state"})
-		return
-	}
-
-	if call.IsRecorded {
+	if recID != nil {
 		go func() {
 			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			s.notifyCoreCallEnded(bgCtx, callID, "user_stopped")
+			notifyCoreCallEnded(bgCtx, s.st, s.coreURL, callID, *recID, "user_stopped")
 		}()
 	}
 
@@ -251,18 +258,42 @@ func (s *Server) handleToggleRecording(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (s *Server) notifyCoreCallStarted(ctx context.Context, callID uuid.UUID, callerUsername, callerDisplay, targetUsername, targetDisplay, chatID string, isVideo bool) {
+// handleGetCallRecording confirms that a participant can stream to the current interval.
+func (s *Server) handleGetCallRecording(w http.ResponseWriter, r *http.Request) {
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil || id == uuid.Nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_recording_id"})
+		return
+	}
+	claims, _ := claimsFromContext(r.Context())
+	call, err := s.st.GetActiveCallRecording(r.Context(), id, getUserID(claims))
+	if errors.Is(err, pgx.ErrNoRows) {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "recording_unavailable"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "recording_lookup_failed"})
+		return
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Caller string `json:"caller_username"`
+		Callee string `json:"target_username"`
+	}{call.CallerUserID, call.CalleeUserID})
+}
+
+func (s *Server) notifyCoreCallStarted(ctx context.Context, callID, recordingID uuid.UUID, callerUsername, callerDisplay, targetUsername, targetDisplay, chatID string, isVideo bool) {
 	if s.coreURL == "" {
 		return
 	}
 	payload, err := json.Marshal(map[string]any{
-		"call_id":         callID.String(),
-		"caller_username": callerUsername,
-		"caller_display":  callerDisplay,
-		"target_username": targetUsername,
-		"target_display":  targetDisplay,
-		"chat_id":         chatID,
-		"is_video":        isVideo,
+		"call_id":             callID.String(),
+		"recorder_session_id": recordingID.String(),
+		"caller_username":     callerUsername,
+		"caller_display":      callerDisplay,
+		"target_username":     targetUsername,
+		"target_display":      targetDisplay,
+		"chat_id":             chatID,
+		"is_video":            isVideo,
 	})
 	if err != nil {
 		return
@@ -273,6 +304,11 @@ func (s *Server) notifyCoreCallStarted(ctx context.Context, callID uuid.UUID, ca
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if s.st != nil {
+		if secret := s.st.GetPrimaryWebhookSecret(ctx); secret != "" {
+			req.Header.Set("X-Ligament-Webhook-Secret", secret)
+		}
+	}
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Do(req)
 	if err == nil && resp != nil {
@@ -280,23 +316,29 @@ func (s *Server) notifyCoreCallStarted(ctx context.Context, callID uuid.UUID, ca
 	}
 }
 
-func (s *Server) notifyCoreCallEnded(ctx context.Context, callID uuid.UUID, reason string) {
-	if s.coreURL == "" {
+func notifyCoreCallEnded(ctx context.Context, st *store.Store, coreURL string, callID, recordingID uuid.UUID, reason string) {
+	if coreURL == "" {
 		return
 	}
 	payload, err := json.Marshal(map[string]any{
-		"call_id": callID.String(),
-		"reason":  reason,
+		"call_id":             callID.String(),
+		"recorder_session_id": recordingID.String(),
+		"reason":              reason,
 	})
 	if err != nil {
 		return
 	}
-	endpoint := strings.TrimRight(s.coreURL, "/") + "/apps/chat/api/v1/internal/call-ended"
+	endpoint := strings.TrimRight(coreURL, "/") + "/apps/chat/api/v1/internal/call-ended"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
+	if st != nil {
+		if secret := st.GetPrimaryWebhookSecret(ctx); secret != "" {
+			req.Header.Set("X-Ligament-Webhook-Secret", secret)
+		}
+	}
 	client := &http.Client{Timeout: 5 * time.Second}
 	resp, err := client.Do(req)
 	if err == nil && resp != nil {

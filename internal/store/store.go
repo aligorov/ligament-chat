@@ -129,17 +129,39 @@ func (s *Store) migrate(ctx context.Context) error {
 	return tx.Commit(ctx)
 }
 
-// SaveTrust регистрирует или обновляет публичный ключ Core.
-func (s *Store) SaveTrust(ctx context.Context, instanceID, pubKeyHex, tenantScope string) error {
+// SaveTrust регистрирует или обновляет публичный ключ Core и секрет обратных вебхуков.
+func (s *Store) SaveTrust(ctx context.Context, instanceID, pubKeyHex, tenantScope string, webhookSecrets ...string) error {
+	webhookSecret := ""
+	if len(webhookSecrets) > 0 {
+		webhookSecret = webhookSecrets[0]
+	}
 	_, err := s.pool.Exec(ctx, `
-		INSERT INTO auth_trust (instance_id, public_key_hex, tenant_scope, updated_at)
-		VALUES ($1, $2, $3, NOW())
+		INSERT INTO auth_trust (instance_id, public_key_hex, tenant_scope, webhook_secret, updated_at)
+		VALUES ($1, $2, $3, $4, NOW())
 		ON CONFLICT (instance_id) DO UPDATE
 		SET public_key_hex = EXCLUDED.public_key_hex,
 		    tenant_scope = EXCLUDED.tenant_scope,
+		    webhook_secret = CASE WHEN EXCLUDED.webhook_secret <> '' THEN EXCLUDED.webhook_secret ELSE auth_trust.webhook_secret END,
 		    updated_at = NOW()
-	`, instanceID, pubKeyHex, tenantScope)
+	`, instanceID, pubKeyHex, tenantScope, webhookSecret)
 	return err
+}
+
+// CountTrusts возвращает число зарегистрированных доверенных инстансов Core.
+func (s *Store) CountTrusts(ctx context.Context) (int, error) {
+	var count int
+	err := s.pool.QueryRow(ctx, `SELECT count(*) FROM auth_trust`).Scan(&count)
+	return count, err
+}
+
+// GetPrimaryWebhookSecret возвращает секрет обратных вебхуков доверенного инстанса Core.
+func (s *Store) GetPrimaryWebhookSecret(ctx context.Context) string {
+	if s == nil || s.pool == nil {
+		return ""
+	}
+	var secret string
+	_ = s.pool.QueryRow(ctx, `SELECT webhook_secret FROM auth_trust WHERE webhook_secret <> '' ORDER BY updated_at DESC LIMIT 1`).Scan(&secret)
+	return secret
 }
 
 // GetTrust возвращает Ed25519 публичный ключ для указанного instance_id.
@@ -1032,26 +1054,66 @@ func (s *Store) GetCallSession(ctx context.Context, callID uuid.UUID) (*CallSess
 	return &c, nil
 }
 
-// UpdateCallSession обновляет статус и запись WebRTC звонка.
-func (s *Store) UpdateCallSession(ctx context.Context, callID uuid.UUID, status string, isRecorded bool, recID *uuid.UUID) error {
-	var startedAt, endedAt *time.Time
-	now := time.Now().UTC()
-	if status == "active" {
-		startedAt = &now
-	} else if status == "ended" || status == "rejected" || status == "missed" {
-		endedAt = &now
-	}
+var ErrCallEnded = errors.New("call already ended")
 
-	_, err := s.pool.Exec(ctx, `
-		UPDATE call_sessions
-		SET status = $2,
-		    is_recorded = $3,
-		    recorder_session_id = COALESCE($4, recorder_session_id),
-		    started_at = COALESCE(started_at, $5),
-		    ended_at = COALESCE(ended_at, $6)
-		WHERE id = $1
-	`, callID, status, isRecorded, recID, startedAt, endedAt)
+// FinishCallSession closes an existing session once and returns any active recording.
+func (s *Store) FinishCallSession(ctx context.Context, id uuid.UUID, status string) (bool, *uuid.UUID, error) {
+	var recordingID *uuid.UUID
+	err := s.pool.QueryRow(ctx, `
+		UPDATE call_sessions SET status=$2, ended_at=COALESCE(ended_at,NOW())
+		WHERE id=$1 AND status NOT IN ('ended','missed','rejected')
+		RETURNING CASE WHEN is_recorded THEN COALESCE(recorder_session_id,id) END
+	`, id, status).Scan(&recordingID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil, nil
+	}
+	return err == nil, recordingID, err
+}
+
+func (s *Store) UpdateCallStatus(ctx context.Context, id uuid.UUID, status string) error {
+	result, err := s.pool.Exec(ctx, `
+		UPDATE call_sessions SET status=$2,
+			started_at=CASE WHEN $2='active' THEN COALESCE(started_at, NOW()) ELSE started_at END
+		WHERE id=$1 AND status NOT IN ('ended','missed','rejected')
+	`, id, status)
+	if err == nil && result.RowsAffected() == 0 {
+		return ErrCallEnded
+	}
 	return err
+}
+
+// SetCallRecording changes the recording state and assigns a durable identity to
+// each interval. Repeated enables return the same identity while active.
+func (s *Store) SetCallRecording(ctx context.Context, callID uuid.UUID, record bool) (*uuid.UUID, error) {
+	var recordingID *uuid.UUID
+	err := s.pool.QueryRow(ctx, `
+		UPDATE call_sessions
+		SET is_recorded=$2, recorder_session_id=CASE
+			WHEN NOT $2 THEN recorder_session_id
+			WHEN recorder_session_id IS NULL THEN id
+			WHEN is_recorded THEN recorder_session_id
+			ELSE $3 END
+		WHERE id=$1 AND status='active'
+		RETURNING recorder_session_id
+	`, callID, record, uuid.New()).Scan(&recordingID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrCallEnded
+	}
+	return recordingID, err
+}
+
+func (s *Store) GetActiveCallRecording(ctx context.Context, id uuid.UUID, userID string) (*CallSession, error) {
+	var call CallSession
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, caller_user_id, callee_user_id, recorder_session_id
+		FROM call_sessions
+		WHERE recorder_session_id=$1 AND status='active' AND is_recorded
+			AND $2 IN (caller_user_id, callee_user_id)
+	`, id, userID).Scan(&call.ID, &call.CallerUserID, &call.CalleeUserID, &call.RecorderSessionID)
+	if err != nil {
+		return nil, err
+	}
+	return &call, nil
 }
 
 // SaveAttachment сохраняет метаданные файла вложения.

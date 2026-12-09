@@ -36,7 +36,7 @@ func TestNotifyCoreCallStarted(t *testing.T) {
 
 	callID := uuid.New()
 	chatID := uuid.New().String()
-	srv.notifyCoreCallStarted(context.Background(), callID, "alice", "Alice Smith", "bob", "Bob Jones", chatID, true)
+	srv.notifyCoreCallStarted(context.Background(), callID, callID, "alice", "Alice Smith", "bob", "Bob Jones", chatID, true)
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -79,12 +79,8 @@ func TestNotifyCoreCallEnded(t *testing.T) {
 	}))
 	defer coreSrv.Close()
 
-	srv := &Server{
-		coreURL: coreSrv.URL,
-	}
-
 	callID := uuid.New()
-	srv.notifyCoreCallEnded(context.Background(), callID, "user_stopped")
+	notifyCoreCallEnded(context.Background(), nil, coreSrv.URL, callID, callID, "user_stopped")
 
 	mu.Lock()
 	defer mu.Unlock()

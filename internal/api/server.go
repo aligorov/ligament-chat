@@ -74,6 +74,7 @@ func (s *Server) routes() {
 	s.mux.Handle("POST /api/v1/calls/start", s.authMiddleware(http.HandlerFunc(s.handleStartCall)))
 	s.mux.Handle("POST /api/v1/calls/{id}/status", s.authMiddleware(http.HandlerFunc(s.handleCallStatus)))
 	s.mux.Handle("POST /api/v1/calls/{id}/record", s.authMiddleware(http.HandlerFunc(s.handleToggleRecording)))
+	s.mux.Handle("GET /api/v1/recording-sessions/{id}", s.authMiddleware(http.HandlerFunc(s.handleGetCallRecording)))
 
 	// Attachments
 	s.mux.Handle("POST /api/v1/attachments/upload", s.authMiddleware(http.HandlerFunc(s.handleUploadAttachment)))

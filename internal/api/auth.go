@@ -26,11 +26,13 @@ func claimsFromContext(ctx context.Context) (*contract.ChatClaims, bool) {
 }
 
 type registerTrustRequest struct {
-	InstanceID   string `json:"instance_id"`
-	PublicKeyHex string `json:"public_key_hex"`
-	TenantScope  string `json:"tenant_scope"`
-	Timestamp    int64  `json:"timestamp"`
-	Signature    string `json:"signature"`
+	InstanceID       string `json:"instance_id"`
+	PublicKeyHex     string `json:"public_key_hex"`
+	TenantScope      string `json:"tenant_scope"`
+	Timestamp        int64  `json:"timestamp"`
+	Signature        string `json:"signature"`
+	WebhookSecret    string `json:"webhook_secret,omitempty"`
+	WebhookSignature string `json:"webhook_signature,omitempty"`
 }
 
 // handleRegisterTrust — POST /api/v1/auth/trust
@@ -80,6 +82,15 @@ func (s *Server) handleRegisterTrust(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.WebhookSecret != "" {
+		wSigBytes, wErr := hex.DecodeString(req.WebhookSignature)
+		wMsg := fmt.Sprintf("ligament-chat-webhook-secret:%s:%s:%d", instanceID.String(), req.WebhookSecret, req.Timestamp)
+		if wErr != nil || len(wSigBytes) != ed25519.SignatureSize || !ed25519.Verify(pubBytes, []byte(wMsg), wSigBytes) {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "invalid_webhook_signature"})
+			return
+		}
+	}
+
 	// Защита от подмены ключей (Key Substitution Attack / TOFU):
 	// Если инстанс уже зарегистрирован, запрещаем перезапись публичного ключа другим ключом.
 	existingPub, _, err := s.st.GetTrust(r.Context(), instanceID.String())
@@ -90,7 +101,7 @@ func (s *Server) handleRegisterTrust(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if err := s.st.SaveTrust(r.Context(), instanceID.String(), req.PublicKeyHex, req.TenantScope); err != nil {
+	if err := s.st.SaveTrust(r.Context(), instanceID.String(), req.PublicKeyHex, req.TenantScope, req.WebhookSecret); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed_to_save_trust"})
 		return
 	}

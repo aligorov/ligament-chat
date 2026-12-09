@@ -323,6 +323,31 @@ func (h *Hub) ConsumeCallIfMissed(userA, userB string) (*ActiveCall, bool) {
 	return ac, true
 }
 
+// finishStoredCall closes persisted recording admission before notifying Core.
+func (h *Hub) finishStoredCall(callID string) {
+	id, err := uuid.Parse(callID)
+	if err != nil || h.st == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	changed, recordingID, err := h.st.FinishCallSession(ctx, id, "ended")
+	if err != nil {
+		slog.Warn("hub.finish_call_session", "call_id", id, "error", err)
+		return
+	}
+	if changed && recordingID != nil {
+		h.mu.RLock()
+		coreURL := h.coreURL
+		h.mu.RUnlock()
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			notifyCoreCallEnded(ctx, h.st, coreURL, id, *recordingID, "ended")
+		}()
+	}
+}
+
 func (h *Hub) finishMissedCall(ac *ActiveCall, reason string) {
 	if ac == nil {
 		return
@@ -403,6 +428,26 @@ func (h *Hub) RecordMissedCall(ctx context.Context, callID, callerID, callerName
 	}
 }
 
+func (h *Hub) postCoreInternal(endpoint string, payload []byte) {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if h.st != nil {
+		if secret := h.st.GetPrimaryWebhookSecret(ctx); secret != "" {
+			req.Header.Set("X-Ligament-Webhook-Secret", secret)
+		}
+	}
+	client := &http.Client{Timeout: 4 * time.Second}
+	resp, err := client.Do(req)
+	if err == nil && resp != nil {
+		_ = resp.Body.Close()
+	}
+}
+
 // notifyCoreCallDismiss уведомляет Core о необходимости скрыть уведомление о входящем звонке на других устройствах
 func (h *Hub) notifyCoreCallDismiss(targetUser, callerID, chatID, reason string) {
 	h.mu.RLock()
@@ -422,11 +467,7 @@ func (h *Hub) notifyCoreCallDismiss(targetUser, callerID, chatID, reason string)
 		return
 	}
 	endpoint := strings.TrimRight(coreURL, "/") + "/apps/chat/api/v1/internal/notify-call-dismiss"
-	client := &http.Client{Timeout: 4 * time.Second}
-	resp, err := client.Post(endpoint, "application/json", bytes.NewReader(payload))
-	if err == nil && resp != nil {
-		_ = resp.Body.Close()
-	}
+	h.postCoreInternal(endpoint, payload)
 }
 
 // notifyCoreCall уведомляет Core о звонке временно отключенному абоненту для отправки push.
@@ -450,11 +491,7 @@ func (h *Hub) notifyCoreCall(callerID, targetID, chatID, callID string, isVideo 
 		return
 	}
 	endpoint := strings.TrimRight(coreURL, "/") + "/apps/chat/api/v1/internal/notify-call"
-	client := &http.Client{Timeout: 4 * time.Second}
-	resp, err := client.Post(endpoint, "application/json", bytes.NewReader(payload))
-	if err == nil && resp != nil {
-		_ = resp.Body.Close()
-	}
+	h.postCoreInternal(endpoint, payload)
 }
 
 // notifyCoreUnread уведомляет Core о наличии непрочитанных сообщений у пользователя (периодический воркер-напоминатель).
@@ -479,11 +516,7 @@ func (h *Hub) notifyCoreUnread(targetUser string, totalUnread, chatsCount int, c
 		return
 	}
 	endpoint := strings.TrimRight(coreURL, "/") + "/apps/chat/api/v1/internal/notify-unread"
-	client := &http.Client{Timeout: 4 * time.Second}
-	resp, err := client.Post(endpoint, "application/json", bytes.NewReader(payload))
-	if err == nil && resp != nil {
-		_ = resp.Body.Close()
-	}
+	h.postCoreInternal(endpoint, payload)
 }
 
 // notifyCoreMessage отправляет мгновенное уведомление в Core при отправке сообщения офлайн-участнику.
@@ -506,11 +539,7 @@ func (h *Hub) notifyCoreMessage(targetUser, chatID, chatTitle, senderName, messa
 		return
 	}
 	endpoint := strings.TrimRight(coreURL, "/") + "/apps/chat/api/v1/internal/notify-message"
-	client := &http.Client{Timeout: 4 * time.Second}
-	resp, err := client.Post(endpoint, "application/json", bytes.NewReader(payload))
-	if err == nil && resp != nil {
-		_ = resp.Body.Close()
-	}
+	h.postCoreInternal(endpoint, payload)
 }
 
 // IsUserInRoom проверяет, находится ли пользователь прямо сейчас в комнате (например chat:<id>)
@@ -1210,6 +1239,11 @@ func (c *Client) readPump() {
 				}
 
 				if sigType == "hangup" || sigType == "cancel" {
+					callID, _ := msg.Payload["call_id"].(string)
+					if ac, ok := c.hub.ActiveCallByID(callID); ok && ac.Connected && ac.ChatID == msg.ChatID &&
+						callPairKey(ac.CallerID, ac.CalleeID) == callPairKey(c.userID, msg.TargetID) {
+						c.hub.finishStoredCall(callID)
+					}
 					c.hub.CancelPendingCall(c.userID, msg.TargetID)
 					c.hub.CancelPendingCall(msg.TargetID, c.userID)
 					if missed, ok := c.hub.ConsumeCallIfMissed(c.userID, msg.TargetID); ok {
