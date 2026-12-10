@@ -5,6 +5,7 @@ package api
 import (
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/aligorov/ligament-chat/internal/store"
@@ -19,9 +20,21 @@ func TestCallRecordingIntervalsAndAdmission(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	call := &store.CallSession{ID: uuid.New(), ChatID: chat.ID, CallerUserID: caller, CalleeUserID: callee, Status: "active"}
+	call := &store.CallSession{ID: uuid.New(), ChatID: chat.ID, CallerUserID: caller, CalleeUserID: callee, Status: "ringing"}
 	if err := st.CreateCallSession(t.Context(), call); err != nil {
 		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/calls/"+call.ID.String()+"/status", strings.NewReader(`{"status":"active"}`))
+	req.Header.Set("Authorization", "Bearer "+makeToken(t, issuer, key, callee, callee, "chat_user", nil))
+	res := httptest.NewRecorder()
+	srv.ServeHTTP(res, req)
+	if res.Code != http.StatusOK {
+		t.Fatalf("answering call returned %d: %s", res.Code, res.Body.String())
+	}
+	active, err := st.GetCallSession(t.Context(), call.ID)
+	if err != nil || active.Status != "active" || active.StartedAt == nil {
+		t.Fatalf("answered call was not marked active: %v, %v", active, err)
 	}
 
 	recording := func(enabled bool) uuid.UUID {

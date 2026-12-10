@@ -1072,8 +1072,8 @@ func (s *Store) FinishCallSession(ctx context.Context, id uuid.UUID, status stri
 
 func (s *Store) UpdateCallStatus(ctx context.Context, id uuid.UUID, status string) error {
 	result, err := s.pool.Exec(ctx, `
-		UPDATE call_sessions SET status=$2,
-			started_at=CASE WHEN $2='active' THEN COALESCE(started_at, NOW()) ELSE started_at END
+		UPDATE call_sessions SET status=$2::varchar,
+			started_at=CASE WHEN $2::varchar='active' THEN COALESCE(started_at, NOW()) ELSE started_at END
 		WHERE id=$1 AND status NOT IN ('ended','missed','rejected')
 	`, id, status)
 	if err == nil && result.RowsAffected() == 0 {
