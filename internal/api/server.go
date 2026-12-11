@@ -25,9 +25,7 @@ func NewServer(st *store.Store, hub *Hub, dataDir, recorderURL, coreURL string) 
 		coreURL:     coreURL,
 	}
 	if hub != nil {
-		hub.mu.Lock()
-		hub.coreURL = coreURL
-		hub.mu.Unlock()
+		hub.setCoreURL(coreURL)
 	}
 
 	s.routes()

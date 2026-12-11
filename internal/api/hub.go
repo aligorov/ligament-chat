@@ -128,6 +128,12 @@ func NewHub(st ...*store.Store) *Hub {
 	return h
 }
 
+func (h *Hub) setCoreURL(coreURL string) {
+	h.mu.Lock()
+	h.coreURL = coreURL
+	h.mu.Unlock()
+}
+
 func (h *Hub) SetStore(st *store.Store) {
 	h.mu.Lock()
 	defer h.mu.Unlock()

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -154,7 +155,7 @@ func TestNotifyCoreCallDismiss(t *testing.T) {
 	defer coreSrv.Close()
 
 	hub := NewHub()
-	hub.coreURL = coreSrv.URL
+	hub.setCoreURL(coreSrv.URL)
 	hub.notifyCoreCallDismiss("bob", "alice", "chat-123", "answered_elsewhere")
 
 	mu.Lock()
@@ -177,53 +178,75 @@ func dialTestWSClient(t *testing.T, wsURL, username, actorName string) *websocke
 	return conn
 }
 
-func TestHubWebRTCSignal_IceRestartAndRoomDirect(t *testing.T) {
-	var mu sync.Mutex
-	var corePaths []string
-
-	coreSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		corePaths = append(corePaths, r.URL.Path)
-		mu.Unlock()
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer coreSrv.Close()
-
-	hub := NewHub()
-	hub.coreURL = coreSrv.URL
+func startTestCallWS(t *testing.T, hub *Hub) string {
+	t.Helper()
 	stop := make(chan struct{})
 	go hub.Run(stop)
-	defer close(stop)
+	t.Cleanup(func() { close(stop) })
 
+	srv := &Server{hub: hub}
 	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
-			return
+		claims := &contract.ChatClaims{
+			Username:  r.URL.Query().Get("user"),
+			ActorName: r.URL.Query().Get("name"),
+			ExpiresAt: time.Now().Add(time.Minute).Unix(),
 		}
-		user := r.URL.Query().Get("user")
-		name := r.URL.Query().Get("name")
-		client := &Client{
-			hub:    hub,
-			claims: &contract.ChatClaims{Username: user, ActorName: name},
-			conn:   conn,
-			userID: user,
-			send:   make(chan []byte, 64),
-			rooms:  make(map[string]bool),
-		}
-		hub.register <- client
-		go client.writePump()
-		client.readPump()
+		srv.handleWS(w, r.WithContext(context.WithValue(r.Context(), ctxKeyClaims, claims)))
 	}))
-	defer wsSrv.Close()
+	t.Cleanup(wsSrv.Close)
+	return "ws" + strings.TrimPrefix(wsSrv.URL, "http")
+}
 
-	wsURL := "ws" + strings.TrimPrefix(wsSrv.URL, "http")
+func writeTestCallWS(t *testing.T, conn *websocket.Conn, msg HubMessage) {
+	t.Helper()
+	if err := conn.WriteJSON(msg); err != nil {
+		t.Fatalf("send %q: %v", msg.Type, err)
+	}
+}
+
+func readTestCallWS(t *testing.T, conn *websocket.Conn, types ...string) HubMessage {
+	t.Helper()
+	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		var msg HubMessage
+		if err := conn.ReadJSON(&msg); err != nil {
+			t.Fatalf("read one of %v: %v", types, err)
+		}
+		if slices.Contains(types, msg.Type) {
+			return msg
+		}
+	}
+}
+
+func TestHubWebRTCSignal_IceRestartAndRoomDirect(t *testing.T) {
+	notifyCall := make(chan struct{}, 2)
+	coreSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/apps/chat/api/v1/internal/notify-call" {
+			select {
+			case notifyCall <- struct{}{}:
+			default:
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(coreSrv.Close)
+
+	hub := NewHub()
+	hub.setCoreURL(coreSrv.URL)
+	wsURL := startTestCallWS(t, hub)
 	alice := dialTestWSClient(t, wsURL, "alice", "Alice")
 	bobInRoom := dialTestWSClient(t, wsURL, "bob", "Bob")
 	bobLobby := dialTestWSClient(t, wsURL, "bob", "Bob")
 
-	// Wait for registration and drain initial presence updates
-	_ = bobInRoom.WriteJSON(HubMessage{Type: "room.join", ChatID: "room-1"})
-	time.Sleep(60 * time.Millisecond)
+	readTestCallWS(t, bobLobby, "presence.snapshot")
+	writeTestCallWS(t, bobInRoom, HubMessage{Type: "room.join", ChatID: "room-1"})
+	// The room can echo this event only after processing the preceding join.
+	writeTestCallWS(t, bobInRoom, HubMessage{Type: "chat.typing", ChatID: "room-1"})
+	if msg := readTestCallWS(t, bobInRoom, "chat.typing"); msg.ChatID != "room-1" || msg.Payload["user_id"] != "bob" {
+		t.Fatalf("unexpected room echo: %+v", msg)
+	}
 
 	// SendDirectIfNotInRoom delivers ONLY to bobLobby, not bobInRoom
 	hub.SendDirectIfNotInRoom("bob", "chat:room-1", HubMessage{
@@ -234,134 +257,86 @@ func TestHubWebRTCSignal_IceRestartAndRoomDirect(t *testing.T) {
 		},
 	})
 
-	_ = bobLobby.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-	gotLobbyChat := false
-	for i := 0; i < 5; i++ {
-		var m HubMessage
-		if err := bobLobby.ReadJSON(&m); err != nil {
-			break
-		}
-		if m.Type == "chat.message" && m.ChatID == "room-1" {
-			gotLobbyChat = true
-			break
-		}
-	}
-	if !gotLobbyChat {
-		t.Fatalf("expected bobLobby to receive direct chat.message outside room-1")
+	if msg := readTestCallWS(t, bobLobby, "chat.message"); msg.ChatID != "room-1" || msg.Payload["body"] != "hello-outside" {
+		t.Fatalf("unexpected lobby message: %+v", msg)
 	}
 
-	_ = bobInRoom.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
-	for {
-		var m HubMessage
-		if err := bobInRoom.ReadJSON(&m); err != nil {
-			break
-		}
-		if m.Type == "chat.message" && m.ChatID == "room-1" {
-			t.Fatalf("expected bobInRoom NOT to receive SendDirectIfNotInRoom duplicate")
-		}
+	// A marker on the same direct queue follows any misrouted chat message.
+	hub.SendDirect("bob", HubMessage{Type: "test.direct.done"})
+	if msg := readTestCallWS(t, bobInRoom, "chat.message", "test.direct.done"); msg.Type != "test.direct.done" {
+		t.Fatalf("in-room client got an unexpected direct message: %+v", msg)
 	}
 
-	// Offer -> Answer -> ice_restart Offer must keep Connected=true and NOT trigger second notify-call
-	_ = alice.WriteJSON(HubMessage{
+	writeTestCallWS(t, alice, HubMessage{
 		Type:     "webrtc.signal",
 		ChatID:   "room-1",
 		TargetID: "bob",
 		Payload:  map[string]any{"type": "offer", "call_id": "c-live", "is_video": false},
 	})
-	time.Sleep(60 * time.Millisecond)
+	if msg := readTestCallWS(t, bobInRoom, "webrtc.signal"); msg.Payload["type"] != "offer" || msg.Payload["call_id"] != "c-live" {
+		t.Fatalf("unexpected original offer: %+v", msg)
+	}
+	select {
+	case <-notifyCall:
+	case <-time.After(2 * time.Second):
+		t.Fatal("initial offer did not send a call notification")
+	}
 
-	_ = bobInRoom.WriteJSON(HubMessage{
+	writeTestCallWS(t, bobInRoom, HubMessage{
 		Type:     "webrtc.signal",
 		ChatID:   "room-1",
 		TargetID: "alice",
-		Payload:  map[string]any{"type": "answer"},
+		Payload:  map[string]any{"type": "answer", "sdp": "test-sdp", "call_id": "c-live"},
 	})
-	time.Sleep(60 * time.Millisecond)
+	if msg := readTestCallWS(t, alice, "webrtc.signal"); msg.Payload["type"] != "answer" || msg.Payload["call_id"] != "c-live" {
+		t.Fatalf("unexpected answer: %+v", msg)
+	}
 
-	// Send ICE restart offer
-	_ = alice.WriteJSON(HubMessage{
+	writeTestCallWS(t, alice, HubMessage{
 		Type:     "webrtc.signal",
 		ChatID:   "room-1",
 		TargetID: "bob",
-		Payload:  map[string]any{"type": "offer", "ice_restart": true},
+		Payload:  map[string]any{"type": "offer", "ice_restart": true, "call_id": "c-live"},
 	})
-	time.Sleep(80 * time.Millisecond)
-
-	if ac, missed := hub.ConsumeCallIfMissed("alice", "bob"); missed || ac != nil {
-		t.Fatalf("expected ice_restart offer NOT to reset connected state to missed, got missed=%v ac=%+v", missed, ac)
+	if msg := readTestCallWS(t, bobInRoom, "webrtc.signal"); msg.Payload["ice_restart"] != true || msg.Payload["call_id"] != "c-live" {
+		t.Fatalf("unexpected restart offer: %+v", msg)
 	}
 
-	mu.Lock()
-	defer mu.Unlock()
-	notifyCallCount := 0
-	for _, p := range corePaths {
-		if p == "/apps/chat/api/v1/internal/notify-call" {
-			notifyCallCount++
-		}
+	if ac, ok := hub.ActiveCallByID("c-live"); !ok || !ac.Connected {
+		t.Fatalf("expected connected call after ICE restart, got ok=%v ac=%+v", ok, ac)
 	}
-	if notifyCallCount != 1 {
-		t.Fatalf("expected exactly 1 notify-call (ice_restart must not trigger ring push), got %d (%v)", notifyCallCount, corePaths)
+
+	select {
+	case <-notifyCall:
+		t.Fatal("ICE restart sent a second call notification")
+	case <-time.After(100 * time.Millisecond):
 	}
 }
 
 // Телефон абонента, проснувшийся от push, получает offer и ранние ICE, даже если
 // у абонента уже открыт десктоп; буфер живёт до answer.
 func TestHubWebRTCSignal_LateDeviceGetsOffer(t *testing.T) {
-	hub := NewHub()
-	stop := make(chan struct{})
-	go hub.Run(stop)
-	defer close(stop)
-
-	wsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		conn, err := upgrader.Upgrade(w, r, nil)
-		if err != nil {
-			return
-		}
-		user := r.URL.Query().Get("user")
-		client := &Client{
-			hub:    hub,
-			claims: &contract.ChatClaims{Username: user, ActorName: user},
-			conn:   conn,
-			userID: user,
-			send:   make(chan []byte, 64),
-			rooms:  make(map[string]bool),
-		}
-		hub.register <- client
-		go client.writePump()
-		client.readPump()
-	}))
-	defer wsSrv.Close()
-
-	wsURL := "ws" + strings.TrimPrefix(wsSrv.URL, "http")
+	wsURL := startTestCallWS(t, NewHub())
 	alice := dialTestWSClient(t, wsURL, "alice", "alice")
-	_ = dialTestWSClient(t, wsURL, "bob", "bob") // десктоп онлайн
-	time.Sleep(60 * time.Millisecond)
+	desktop := dialTestWSClient(t, wsURL, "bob", "bob")
+	readTestCallWS(t, desktop, "presence.snapshot")
 
-	_ = alice.WriteJSON(HubMessage{Type: "webrtc.signal", ChatID: "room-1", TargetID: "bob",
+	writeTestCallWS(t, alice, HubMessage{Type: "webrtc.signal", ChatID: "room-1", TargetID: "bob",
 		Payload: map[string]any{"type": "offer", "call_id": "c-1", "sdp": "x"}})
-	_ = alice.WriteJSON(HubMessage{Type: "webrtc.signal", ChatID: "room-1", TargetID: "bob",
-		Payload: map[string]any{"type": "candidate", "candidate": "c"}})
-	time.Sleep(60 * time.Millisecond)
+	writeTestCallWS(t, alice, HubMessage{Type: "webrtc.signal", ChatID: "room-1", TargetID: "bob",
+		Payload: map[string]any{"type": "candidate", "candidate": "c", "call_id": "c-1"}})
 
+	checkOfferAndCandidate := func(conn *websocket.Conn) {
+		t.Helper()
+		for _, kind := range []string{"offer", "candidate"} {
+			msg := readTestCallWS(t, conn, "webrtc.signal")
+			if msg.Payload["type"] != kind || msg.Payload["call_id"] != "c-1" {
+				t.Fatalf("expected %s for c-1, got %+v", kind, msg)
+			}
+		}
+	}
+	// The Hub buffers both signals before delivering them to the desktop.
+	checkOfferAndCandidate(desktop)
 	phone := dialTestWSClient(t, wsURL, "bob", "bob")
-	_ = phone.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
-	gotOffer, gotCand := false, false
-	for i := 0; i < 10 && !(gotOffer && gotCand); i++ {
-		var m HubMessage
-		if err := phone.ReadJSON(&m); err != nil {
-			break
-		}
-		if m.Type != "webrtc.signal" {
-			continue
-		}
-		switch m.Payload["type"] {
-		case "offer":
-			gotOffer = true
-		case "candidate":
-			gotCand = true
-		}
-	}
-	if !gotOffer || !gotCand {
-		t.Fatalf("late device must receive buffered offer and candidate, offer=%v cand=%v", gotOffer, gotCand)
-	}
+	checkOfferAndCandidate(phone)
 }
