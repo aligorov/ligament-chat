@@ -1082,24 +1082,55 @@ func (s *Store) UpdateCallStatus(ctx context.Context, id uuid.UUID, status strin
 	return err
 }
 
-// SetCallRecording changes the recording state and assigns a durable identity to
-// each interval. Repeated enables return the same identity while active.
-func (s *Store) SetCallRecording(ctx context.Context, callID uuid.UUID, record bool) (*uuid.UUID, error) {
-	var recordingID *uuid.UUID
+// PrepareCallRecording reserves an interval without authorizing media. Repeated
+// starts of a running recording return its current ID without opening a new one.
+func (s *Store) PrepareCallRecording(ctx context.Context, callID uuid.UUID) (uuid.UUID, bool, error) {
+	var id uuid.UUID
+	var active bool
 	err := s.pool.QueryRow(ctx, `
-		UPDATE call_sessions
-		SET is_recorded=$2, recorder_session_id=CASE
-			WHEN NOT $2 THEN recorder_session_id
+		UPDATE call_sessions SET recorder_session_id=CASE
 			WHEN recorder_session_id IS NULL THEN id
 			WHEN is_recorded THEN recorder_session_id
-			ELSE $3 END
+			ELSE $2 END
 		WHERE id=$1 AND status='active'
-		RETURNING recorder_session_id
-	`, callID, record, uuid.New()).Scan(&recordingID)
+		RETURNING recorder_session_id, is_recorded
+	`, callID, uuid.New()).Scan(&id, &active)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return uuid.Nil, false, ErrCallEnded
+	}
+	return id, active, err
+}
+
+// ConfirmCallRecording cannot revive an interval cancelled during the Core request.
+func (s *Store) ConfirmCallRecording(ctx context.Context, callID, id uuid.UUID) error {
+	res, err := s.pool.Exec(ctx, `
+		UPDATE call_sessions SET is_recorded=true
+		WHERE id=$1 AND status='active' AND recorder_session_id=$2
+	`, callID, id)
+	if err == nil && res.RowsAffected() == 0 {
+		return ErrCallEnded
+	}
+	return err
+}
+
+func (s *Store) StopCallRecording(ctx context.Context, callID uuid.UUID) (*uuid.UUID, error) {
+	var id *uuid.UUID
+	// Rotate a pending reservation, so a late success cannot enable it.
+	err := s.pool.QueryRow(ctx, `
+		WITH prior AS (
+			SELECT id, recorder_session_id, is_recorded FROM call_sessions
+			WHERE id=$1 AND status='active' FOR UPDATE
+		)
+		UPDATE call_sessions c SET is_recorded=false, recorder_session_id=CASE
+			WHEN prior.is_recorded OR prior.recorder_session_id IS NULL THEN prior.recorder_session_id
+			ELSE $2 END
+		FROM prior WHERE c.id=prior.id
+		RETURNING CASE WHEN prior.is_recorded THEN prior.recorder_session_id END
+	`, callID, uuid.New()).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrCallEnded
 	}
-	return recordingID, err
+	return id, err
 }
 
 func (s *Store) GetActiveCallRecording(ctx context.Context, id uuid.UUID, userID string) (*CallSession, error) {

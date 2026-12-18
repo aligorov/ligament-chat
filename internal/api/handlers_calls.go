@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -165,14 +166,13 @@ func (s *Server) handleToggleRecording(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	isAdmin := claims != nil && (claims.Role == "admin" || claims.Role == "superadmin" || claims.Role == "chat_admin")
-	if !isAdmin && call.CallerUserID != userID && call.CalleeUserID != userID {
+	if call.CallerUserID != userID && call.CalleeUserID != userID {
 		writeJSON(w, http.StatusForbidden, map[string]string{"error": "access_denied_to_call"})
 		return
 	}
 
 	var req toggleRecordingReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 16*1024)).Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"})
 		return
 	}
@@ -182,17 +182,20 @@ func (s *Server) handleToggleRecording(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	recID, err := s.st.SetCallRecording(r.Context(), callID, req.Record)
-	if errors.Is(err, store.ErrCallEnded) {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "call_not_active"})
-		return
-	}
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed_to_update_recording_state"})
-		return
-	}
-
 	if req.Record {
+		recID, active, err := s.st.PrepareCallRecording(r.Context(), callID)
+		if errors.Is(err, store.ErrCallEnded) {
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "call_not_active"})
+			return
+		}
+		if err != nil {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed_to_update_recording_state"})
+			return
+		}
+		if active {
+			writeJSON(w, http.StatusOK, map[string]any{"is_recorded": true, "recorder_session_id": recID})
+			return
+		}
 		callerDisplay := call.CallerUserID
 		targetDisplay := call.CalleeUserID
 		if claims != nil && claims.ActorName != "" {
@@ -203,9 +206,24 @@ func (s *Server) handleToggleRecording(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		notifyCtx, notifyCancel := context.WithTimeout(r.Context(), 3*time.Second)
-		s.notifyCoreCallStarted(notifyCtx, callID, *recID, call.CallerUserID, callerDisplay, call.CalleeUserID, targetDisplay, call.ChatID.String(), req.IsVideo)
+		notifyCtx, notifyCancel := context.WithTimeout(r.Context(), 6*time.Second)
+		status := s.notifyCoreCallStarted(notifyCtx, callID, recID, call.CallerUserID, callerDisplay, call.CalleeUserID, targetDisplay, call.ChatID.String(), req.IsVideo)
 		notifyCancel()
+		if status != http.StatusOK {
+			if status != http.StatusForbidden && status != http.StatusConflict && status != http.StatusGone {
+				status = http.StatusBadGateway
+			}
+			writeJSON(w, status, map[string]string{"error": "recording_start_failed"})
+			return
+		}
+		if err := s.st.ConfirmCallRecording(r.Context(), callID, recID); err != nil {
+			// An in-flight stop/end wins. Close only our own interval at Recorder.
+			closeCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+			defer cancel()
+			notifyCoreCallEnded(closeCtx, s.st, s.coreURL, callID, recID, "start_cancelled")
+			writeJSON(w, http.StatusConflict, map[string]string{"error": "recording_cancelled"})
+			return
+		}
 
 		if s.hub != nil {
 			recMsg := HubMessage{
@@ -230,6 +248,15 @@ func (s *Server) handleToggleRecording(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	recID, err := s.st.StopCallRecording(r.Context(), callID)
+	if errors.Is(err, store.ErrCallEnded) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": "call_not_active"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed_to_update_recording_state"})
+		return
+	}
 	if recID != nil {
 		go func() {
 			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -243,8 +270,9 @@ func (s *Server) handleToggleRecording(w http.ResponseWriter, r *http.Request) {
 			Type:   "call.recording",
 			ChatID: call.ChatID.String(),
 			Payload: map[string]any{
-				"call_id":     callID.String(),
-				"is_recorded": false,
+				"call_id":             callID.String(),
+				"is_recorded":         false,
+				"recorder_session_id": recID,
 			},
 		}
 		s.hub.SendDirect(call.CallerUserID, recMsg)
@@ -256,6 +284,42 @@ func (s *Server) handleToggleRecording(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"is_recorded": false,
 	})
+}
+
+// handleRecordingState reconciles a missed notification after a reconnect.
+// Reading a P2P call must not create a session or reserve a recording interval.
+func (s *Server) handleRecordingState(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil || id == uuid.Nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_call_id"})
+		return
+	}
+	claims, _ := claimsFromContext(r.Context())
+	user := getUserID(claims)
+	call, err := s.st.GetCallSession(r.Context(), id)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "recording_lookup_failed"})
+		return
+	}
+	if call == nil && s.hub != nil {
+		if active, ok := s.hub.ActiveCallByID(id.String()); ok {
+			call = &store.CallSession{CallerUserID: active.CallerID, CalleeUserID: active.CalleeID}
+		}
+	}
+	if call == nil || user == "" || user != call.CallerUserID && user != call.CalleeUserID {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "call_not_found"})
+		return
+	}
+	var interval *uuid.UUID
+	if call.Status == "active" && call.IsRecorded {
+		interval = call.RecorderSessionID
+	}
+	writeJSON(w, http.StatusOK, struct {
+		CallID   uuid.UUID  `json:"call_id"`
+		Recorded bool       `json:"is_recorded"`
+		Interval *uuid.UUID `json:"recorder_session_id,omitempty"`
+	}{id, interval != nil, interval})
 }
 
 // handleGetCallRecording confirms that a participant can stream to the current interval.
@@ -281,9 +345,9 @@ func (s *Server) handleGetCallRecording(w http.ResponseWriter, r *http.Request) 
 	}{call.CallerUserID, call.CalleeUserID})
 }
 
-func (s *Server) notifyCoreCallStarted(ctx context.Context, callID, recordingID uuid.UUID, callerUsername, callerDisplay, targetUsername, targetDisplay, chatID string, isVideo bool) {
+func (s *Server) notifyCoreCallStarted(ctx context.Context, callID, recordingID uuid.UUID, callerUsername, callerDisplay, targetUsername, targetDisplay, chatID string, isVideo bool) int {
 	if s.coreURL == "" {
-		return
+		return http.StatusBadGateway
 	}
 	payload, err := json.Marshal(map[string]any{
 		"call_id":             callID.String(),
@@ -296,12 +360,12 @@ func (s *Server) notifyCoreCallStarted(ctx context.Context, callID, recordingID 
 		"is_video":            isVideo,
 	})
 	if err != nil {
-		return
+		return http.StatusBadGateway
 	}
 	endpoint := strings.TrimRight(s.coreURL, "/") + "/apps/chat/api/v1/internal/call-started"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return
+		return http.StatusBadGateway
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if s.st != nil {
@@ -309,11 +373,22 @@ func (s *Server) notifyCoreCallStarted(ctx context.Context, callID, recordingID 
 			req.Header.Set("X-Ligament-Webhook-Secret", secret)
 		}
 	}
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := &http.Client{Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Do(req)
-	if err == nil && resp != nil {
-		_ = resp.Body.Close()
+	if err != nil {
+		return http.StatusBadGateway
 	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return resp.StatusCode
+	}
+	var result struct {
+		Status string `json:"status"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&result); err != nil || result.Status != "ok" {
+		return http.StatusBadGateway
+	}
+	return http.StatusOK
 }
 
 func notifyCoreCallEnded(ctx context.Context, st *store.Store, coreURL string, callID, recordingID uuid.UUID, reason string) {

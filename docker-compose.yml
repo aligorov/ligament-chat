@@ -25,7 +25,7 @@ services:
       retries: 20
 
   chat:
-    image: aligorov/ligament_chat:latest
+    image: aligorov/ligament_chat:v0.1.27
     build: .
     container_name: ligament-chat
     restart: unless-stopped
