@@ -1033,10 +1033,10 @@ func (s *Store) CreateCallSession(ctx context.Context, call *CallSession) error 
 		call.ID = uuid.New()
 	}
 	err := s.pool.QueryRow(ctx, `
-		INSERT INTO call_sessions (id, chat_id, caller_user_id, callee_user_id, status, is_recorded, recorder_session_id, created_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, NOW())
+		INSERT INTO call_sessions (id, chat_id, caller_user_id, callee_user_id, status, is_recorded, recorder_session_id, is_video, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, NOW())
 		RETURNING created_at
-	`, call.ID, call.ChatID, call.CallerUserID, call.CalleeUserID, call.Status, call.IsRecorded, call.RecorderSessionID).
+	`, call.ID, call.ChatID, call.CallerUserID, call.CalleeUserID, call.Status, call.IsRecorded, call.RecorderSessionID, call.IsVideo).
 		Scan(&call.CreatedAt)
 	return err
 }
@@ -1045,9 +1045,9 @@ func (s *Store) CreateCallSession(ctx context.Context, call *CallSession) error 
 func (s *Store) GetCallSession(ctx context.Context, callID uuid.UUID) (*CallSession, error) {
 	var c CallSession
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, chat_id, caller_user_id, callee_user_id, status, is_recorded, recorder_session_id, started_at, ended_at, created_at
+		SELECT id, chat_id, caller_user_id, callee_user_id, status, is_recorded, recorder_session_id, started_at, ended_at, created_at, is_video, recording_actor
 		FROM call_sessions WHERE id = $1
-	`, callID).Scan(&c.ID, &c.ChatID, &c.CallerUserID, &c.CalleeUserID, &c.Status, &c.IsRecorded, &c.RecorderSessionID, &c.StartedAt, &c.EndedAt, &c.CreatedAt)
+	`, callID).Scan(&c.ID, &c.ChatID, &c.CallerUserID, &c.CalleeUserID, &c.Status, &c.IsRecorded, &c.RecorderSessionID, &c.StartedAt, &c.EndedAt, &c.CreatedAt, &c.IsVideo, &c.RecordingActor)
 	if err != nil {
 		return nil, err
 	}
@@ -1102,11 +1102,11 @@ func (s *Store) PrepareCallRecording(ctx context.Context, callID uuid.UUID) (uui
 }
 
 // ConfirmCallRecording cannot revive an interval cancelled during the Core request.
-func (s *Store) ConfirmCallRecording(ctx context.Context, callID, id uuid.UUID) error {
+func (s *Store) ConfirmCallRecording(ctx context.Context, callID, id uuid.UUID, actor string, video bool) error {
 	res, err := s.pool.Exec(ctx, `
-		UPDATE call_sessions SET is_recorded=true
+		UPDATE call_sessions SET is_recorded=true, recording_actor=$3, is_video=is_video OR $4
 		WHERE id=$1 AND status='active' AND recorder_session_id=$2
-	`, callID, id)
+	`, callID, id, actor, video)
 	if err == nil && res.RowsAffected() == 0 {
 		return ErrCallEnded
 	}
@@ -1136,11 +1136,11 @@ func (s *Store) StopCallRecording(ctx context.Context, callID uuid.UUID) (*uuid.
 func (s *Store) GetActiveCallRecording(ctx context.Context, id uuid.UUID, userID string) (*CallSession, error) {
 	var call CallSession
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, caller_user_id, callee_user_id, recorder_session_id
+		SELECT id, caller_user_id, callee_user_id, recorder_session_id, is_video, recording_actor
 		FROM call_sessions
 		WHERE recorder_session_id=$1 AND status='active' AND is_recorded
 			AND $2 IN (caller_user_id, callee_user_id)
-	`, id, userID).Scan(&call.ID, &call.CallerUserID, &call.CalleeUserID, &call.RecorderSessionID)
+	`, id, userID).Scan(&call.ID, &call.CallerUserID, &call.CalleeUserID, &call.RecorderSessionID, &call.IsVideo, &call.RecordingActor)
 	if err != nil {
 		return nil, err
 	}

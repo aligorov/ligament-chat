@@ -1,4 +1,4 @@
-VERSION ?= v0.1.27
+VERSION ?= v0.1.28
 BUILD_DATE ?= $(shell date +%F)
 IMAGE ?= aligorov/ligament_chat
 

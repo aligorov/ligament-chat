@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -16,6 +17,7 @@ import (
 )
 
 type startCallReq struct {
+	IsVideo      bool      `json:"is_video"`
 	ChatID       uuid.UUID `json:"chat_id"`
 	CalleeUserID string    `json:"callee_user_id"`
 }
@@ -46,6 +48,7 @@ func (s *Server) handleStartCall(w http.ResponseWriter, r *http.Request) {
 		CallerUserID: userID,
 		CalleeUserID: req.CalleeUserID,
 		Status:       "ringing",
+		IsVideo:      req.IsVideo,
 	}
 
 	if err := s.st.CreateCallSession(r.Context(), call); err != nil {
@@ -62,6 +65,7 @@ func (s *Server) handleStartCall(w http.ResponseWriter, r *http.Request) {
 			"call_id":        call.ID.String(),
 			"caller_user_id": userID,
 			"caller_name":    callerName,
+			"is_video":       req.IsVideo,
 		},
 	})
 
@@ -104,6 +108,14 @@ func (s *Server) handleCallStatus(w http.ResponseWriter, r *http.Request) {
 
 	isEnding := req.Status == "ended" || req.Status == "rejected" || req.Status == "missed"
 	if !isEnding {
+		if req.Status != "active" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_status"})
+			return
+		}
+		if call.Status != "active" && userID != call.CalleeUserID {
+			writeJSON(w, http.StatusForbidden, map[string]string{"error": "callee_required"})
+			return
+		}
 		if err := s.st.UpdateCallStatus(r.Context(), callID, req.Status); err != nil {
 			if errors.Is(err, store.ErrCallEnded) {
 				writeJSON(w, http.StatusConflict, map[string]string{"error": "call_already_ended"})
@@ -111,6 +123,13 @@ func (s *Server) handleCallStatus(w http.ResponseWriter, r *http.Request) {
 			}
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed_to_update_call"})
 			return
+		}
+		if s.hub != nil && call.Status != "active" {
+			if _, ok := s.hub.ActiveCallByID(callIDStr); ok {
+				s.hub.MarkActiveCallConnected(call.CalleeUserID, call.CallerUserID, callIDStr)
+			} else {
+				go s.watchRecording(ActiveCall{CallID: callIDStr, CallerID: call.CallerUserID, CalleeID: call.CalleeUserID, ChatID: call.ChatID.String(), Connected: true, IsVideo: call.IsVideo}, false)
+			}
 		}
 	} else {
 		changed, recordingID, err := s.st.FinishCallSession(r.Context(), callID, req.Status)
@@ -182,108 +201,39 @@ func (s *Server) handleToggleRecording(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	policy := s.callPolicy(r.Context(), call)
+	if !policy.canToggle(call, userID) {
+		code := "recording_disabled"
+		if policy.Mode == "auto" {
+			code = "recording_mandatory"
+		}
+		if policy.Mode == "" {
+			writeJSON(w, 503, map[string]string{"error": "policy_unavailable"})
+			return
+		}
+		writeJSON(w, 403, map[string]string{"error": code})
+		return
+	}
 	if req.Record {
-		recID, active, err := s.st.PrepareCallRecording(r.Context(), callID)
-		if errors.Is(err, store.ErrCallEnded) {
-			writeJSON(w, http.StatusConflict, map[string]string{"error": "call_not_active"})
-			return
-		}
-		if err != nil {
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed_to_update_recording_state"})
-			return
-		}
-		if active {
-			writeJSON(w, http.StatusOK, map[string]any{"is_recorded": true, "recorder_session_id": recID})
-			return
-		}
-		callerDisplay := call.CallerUserID
-		targetDisplay := call.CalleeUserID
-		if claims != nil && claims.ActorName != "" {
-			if userID == call.CallerUserID {
-				callerDisplay = claims.ActorName
-			} else if userID == call.CalleeUserID {
-				targetDisplay = claims.ActorName
+		video := req.IsVideo || call.IsVideo
+		if s.hub != nil {
+			if active, ok := s.hub.ActiveCallByID(callID.String()); ok {
+				video = active.IsVideo || video
 			}
 		}
-
-		notifyCtx, notifyCancel := context.WithTimeout(r.Context(), 6*time.Second)
-		status := s.notifyCoreCallStarted(notifyCtx, callID, recID, call.CallerUserID, callerDisplay, call.CalleeUserID, targetDisplay, call.ChatID.String(), req.IsVideo)
-		notifyCancel()
-		if status != http.StatusOK {
-			if status != http.StatusForbidden && status != http.StatusConflict && status != http.StatusGone {
-				status = http.StatusBadGateway
-			}
+		recID, status := s.startInterval(r.Context(), call, userID, video, policy)
+		if status != 200 {
 			writeJSON(w, status, map[string]string{"error": "recording_start_failed"})
 			return
 		}
-		if err := s.st.ConfirmCallRecording(r.Context(), callID, recID); err != nil {
-			// An in-flight stop/end wins. Close only our own interval at Recorder.
-			closeCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
-			defer cancel()
-			notifyCoreCallEnded(closeCtx, s.st, s.coreURL, callID, recID, "start_cancelled")
-			writeJSON(w, http.StatusConflict, map[string]string{"error": "recording_cancelled"})
-			return
-		}
-
-		if s.hub != nil {
-			recMsg := HubMessage{
-				Type:   "call.recording",
-				ChatID: call.ChatID.String(),
-				Payload: map[string]any{
-					"call_id":             callID.String(),
-					"is_recorded":         true,
-					"recorder_session_id": recID.String(),
-				},
-			}
-			s.hub.SendDirect(call.CallerUserID, recMsg)
-			if call.CalleeUserID != call.CallerUserID {
-				s.hub.SendDirect(call.CalleeUserID, recMsg)
-			}
-		}
-
-		writeJSON(w, http.StatusOK, map[string]any{
-			"is_recorded":         true,
-			"recorder_session_id": recID,
-		})
+		writeJSON(w, 200, map[string]any{"is_recorded": true, "recorder_session_id": recID, "can_record": true})
 		return
 	}
-
-	recID, err := s.st.StopCallRecording(r.Context(), callID)
-	if errors.Is(err, store.ErrCallEnded) {
-		writeJSON(w, http.StatusConflict, map[string]string{"error": "call_not_active"})
+	if err := s.stopInterval(r.Context(), call, policy, "user_stopped"); err != nil {
+		writeJSON(w, 409, map[string]string{"error": "call_not_active"})
 		return
 	}
-	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed_to_update_recording_state"})
-		return
-	}
-	if recID != nil {
-		go func() {
-			bgCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			notifyCoreCallEnded(bgCtx, s.st, s.coreURL, callID, *recID, "user_stopped")
-		}()
-	}
-
-	if s.hub != nil {
-		recMsg := HubMessage{
-			Type:   "call.recording",
-			ChatID: call.ChatID.String(),
-			Payload: map[string]any{
-				"call_id":             callID.String(),
-				"is_recorded":         false,
-				"recorder_session_id": recID,
-			},
-		}
-		s.hub.SendDirect(call.CallerUserID, recMsg)
-		if call.CalleeUserID != call.CallerUserID {
-			s.hub.SendDirect(call.CalleeUserID, recMsg)
-		}
-	}
-
-	writeJSON(w, http.StatusOK, map[string]any{
-		"is_recorded": false,
-	})
+	writeJSON(w, 200, map[string]bool{"is_recorded": false, "can_record": true})
 }
 
 // handleRecordingState reconciles a missed notification after a reconnect.
@@ -304,22 +254,32 @@ func (s *Server) handleRecordingState(w http.ResponseWriter, r *http.Request) {
 	}
 	if call == nil && s.hub != nil {
 		if active, ok := s.hub.ActiveCallByID(id.String()); ok {
-			call = &store.CallSession{CallerUserID: active.CallerID, CalleeUserID: active.CalleeID}
+			call = &store.CallSession{CallerUserID: active.CallerID, CalleeUserID: active.CalleeID, Status: "ringing"}
+			if active.Connected {
+				call.Status = "active"
+			}
 		}
 	}
 	if call == nil || user == "" || user != call.CallerUserID && user != call.CalleeUserID {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "call_not_found"})
 		return
 	}
+	var policy callPolicy
+	if call.Status == "active" {
+		policy = s.callPolicy(r.Context(), call)
+	}
 	var interval *uuid.UUID
-	if call.Status == "active" && call.IsRecorded {
+	if call.Status == "active" && call.IsRecorded && policy.permitsInterval(call) {
 		interval = call.RecorderSessionID
 	}
 	writeJSON(w, http.StatusOK, struct {
-		CallID   uuid.UUID  `json:"call_id"`
-		Recorded bool       `json:"is_recorded"`
-		Interval *uuid.UUID `json:"recorder_session_id,omitempty"`
-	}{id, interval != nil, interval})
+		CallID      uuid.UUID  `json:"call_id"`
+		Recorded    bool       `json:"is_recorded"`
+		Interval    *uuid.UUID `json:"recorder_session_id,omitempty"`
+		CanRecord   bool       `json:"can_record"`
+		Mandatory   bool       `json:"mandatory"`
+		Unavailable bool       `json:"policy_unavailable,omitempty"`
+	}{id, interval != nil, interval, policy.canToggle(call, user), policy.Mode == "auto", policy.Mode == ""})
 }
 
 // handleGetCallRecording confirms that a participant can stream to the current interval.
@@ -342,10 +302,12 @@ func (s *Server) handleGetCallRecording(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, struct {
 		Caller string `json:"caller_username"`
 		Callee string `json:"target_username"`
-	}{call.CallerUserID, call.CalleeUserID})
+		Video  bool   `json:"is_video"`
+		Actor  string `json:"requested_by"`
+	}{call.CallerUserID, call.CalleeUserID, call.IsVideo, call.RecordingActor})
 }
 
-func (s *Server) notifyCoreCallStarted(ctx context.Context, callID, recordingID uuid.UUID, callerUsername, callerDisplay, targetUsername, targetDisplay, chatID string, isVideo bool) int {
+func (s *Server) notifyCoreCallStarted(ctx context.Context, callID, recordingID uuid.UUID, callerUsername, callerDisplay, targetUsername, targetDisplay, chatID string, isVideo bool, actor string) int {
 	if s.coreURL == "" {
 		return http.StatusBadGateway
 	}
@@ -358,6 +320,8 @@ func (s *Server) notifyCoreCallStarted(ctx context.Context, callID, recordingID 
 		"target_display":      targetDisplay,
 		"chat_id":             chatID,
 		"is_video":            isVideo,
+		"requested_by":        actor,
+		"automatic":           actor == "",
 	})
 	if err != nil {
 		return http.StatusBadGateway
@@ -404,32 +368,52 @@ func notifyCoreCallEnded(ctx context.Context, st *store.Store, coreURL string, c
 		return
 	}
 	endpoint := strings.TrimRight(coreURL, "/") + "/apps/chat/api/v1/internal/call-ended"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return
-	}
-	req.Header.Set("Content-Type", "application/json")
+	secret := ""
 	if st != nil {
-		if secret := st.GetPrimaryWebhookSecret(ctx); secret != "" {
-			req.Header.Set("X-Ligament-Webhook-Secret", secret)
+		secret = st.GetPrimaryWebhookSecret(ctx)
+	}
+	client := &http.Client{Timeout: 2 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	for _, delay := range []time.Duration{0, 150 * time.Millisecond, 500 * time.Millisecond} {
+		select {
+		case <-ctx.Done():
+			slog.Warn("call end acknowledgement timed out", "interval", recordingID)
+			return
+		case <-time.After(delay):
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+		if err != nil {
+			break
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Ligament-Webhook-Secret", secret)
+		resp, err := client.Do(req)
+		if err != nil {
+			continue
+		}
+		var ack struct {
+			Status string `json:"status"`
+		}
+		err = json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&ack)
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusOK && err == nil && ack.Status == "ok" {
+			return
+		}
+		if resp.StatusCode >= 300 && resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
+			break
 		}
 	}
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Do(req)
-	if err == nil && resp != nil {
-		_ = resp.Body.Close()
-	}
+	slog.Warn("unconfirmed call end", "interval", recordingID)
 }
 
 // loadCallSession возвращает сессию звонка из БД. P2P-звонки идут через WS-сигналинг
 // (webrtc.signal) и живут в памяти хаба — такие фиксируются в БД при первом обращении.
 func (s *Server) loadCallSession(ctx context.Context, callID uuid.UUID) (*store.CallSession, error) {
 	call, err := s.st.GetCallSession(ctx, callID)
-	if err == nil || s.hub == nil {
+	if err == nil || s.hub == nil || !errors.Is(err, pgx.ErrNoRows) {
 		return call, err
 	}
 	ac, ok := s.hub.ActiveCallByID(callID.String())
-	if !ok {
+	if !ok || !ac.Connected {
 		return nil, err
 	}
 	chatUUID, _ := uuid.Parse(ac.ChatID)
@@ -444,6 +428,7 @@ func (s *Server) loadCallSession(ctx context.Context, callID uuid.UUID) (*store.
 		CallerUserID: ac.CallerID,
 		CalleeUserID: ac.CalleeID,
 		Status:       "active",
+		IsVideo:      ac.IsVideo,
 	}
 	if cErr := s.st.CreateCallSession(ctx, created); cErr != nil {
 		// Второй участник мог создать сессию параллельно

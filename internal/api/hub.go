@@ -53,6 +53,8 @@ type Client struct {
 }
 
 type Hub struct {
+	onAnswer      func(ActiveCall)
+	done          chan struct{}
 	mu            sync.RWMutex
 	st            *store.Store
 	clients       map[*Client]bool
@@ -108,6 +110,7 @@ type directEvent struct {
 
 func NewHub(st ...*store.Store) *Hub {
 	h := &Hub{
+		done:          make(chan struct{}),
 		clients:       make(map[*Client]bool),
 		userClients:   make(map[string]map[*Client]bool),
 		roomClients:   make(map[string]map[*Client]bool),
@@ -305,11 +308,17 @@ func (h *Hub) ActiveCallByID(callID string) (ActiveCall, bool) {
 }
 
 // MarkActiveCallConnected отмечает, что абонент ответил на звонок
-func (h *Hub) MarkActiveCallConnected(userA, userB string) {
+func (h *Hub) MarkActiveCallConnected(userA, userB, callID string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if ac, ok := h.activeCalls[callPairKey(userA, userB)]; ok {
+	if ac, ok := h.activeCalls[callPairKey(userA, userB)]; ok && !ac.Connected {
+		if callID != ac.CallID || ac.CalleeID != userA || ac.CallerID != userB {
+			return
+		}
 		ac.Connected = true
+		if h.onAnswer != nil {
+			go h.onAnswer(*ac)
+		}
 	}
 }
 
@@ -331,25 +340,25 @@ func (h *Hub) ConsumeCallIfMissed(userA, userB string) (*ActiveCall, bool) {
 
 // finishStoredCall closes persisted recording admission before notifying Core.
 func (h *Hub) finishStoredCall(callID string) {
+	h.mu.RLock()
+	st, coreURL := h.st, h.coreURL
+	h.mu.RUnlock()
 	id, err := uuid.Parse(callID)
-	if err != nil || h.st == nil {
+	if err != nil || st == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	changed, recordingID, err := h.st.FinishCallSession(ctx, id, "ended")
+	changed, recordingID, err := st.FinishCallSession(ctx, id, "ended")
 	if err != nil {
 		slog.Warn("hub.finish_call_session", "call_id", id, "error", err)
 		return
 	}
 	if changed && recordingID != nil {
-		h.mu.RLock()
-		coreURL := h.coreURL
-		h.mu.RUnlock()
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			notifyCoreCallEnded(ctx, h.st, coreURL, id, *recordingID, "ended")
+			notifyCoreCallEnded(ctx, st, coreURL, id, *recordingID, "ended")
 		}()
 	}
 }
@@ -565,6 +574,7 @@ func (h *Hub) IsUserInRoom(room, userID string) bool {
 }
 
 func (h *Hub) Run(stop <-chan struct{}) {
+	defer close(h.done)
 	for {
 		select {
 		case <-stop:
@@ -652,10 +662,12 @@ func (h *Hub) Run(stop <-chan struct{}) {
 			var disconnectedCalls []*ActiveCall
 			if userLeft {
 				for key, ac := range h.activeCalls {
-					if ac.CallerID == client.userID {
+					if ac.CallerID == client.userID || ac.Connected && ac.CalleeID == client.userID {
 						delete(h.activeCalls, key)
 						if !ac.Connected {
 							disconnectedCalls = append(disconnectedCalls, ac)
+						} else {
+							go h.finishStoredCall(ac.CallID)
 						}
 					}
 				}
@@ -1198,7 +1210,8 @@ func (c *Client) readPump() {
 
 				if sigType == "answer" {
 					c.hub.CancelPendingCall(msg.TargetID, c.userID)
-					c.hub.MarkActiveCallConnected(c.userID, msg.TargetID)
+					answeredID, _ := msg.Payload["call_id"].(string)
+					c.hub.MarkActiveCallConnected(c.userID, msg.TargetID, answeredID)
 					go c.hub.notifyCoreCallDismiss(c.userID, msg.TargetID, msg.ChatID, "answered_elsewhere")
 					c.hub.SendDirect(msg.TargetID, HubMessage{
 						Type:     "webrtc.signal",

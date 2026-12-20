@@ -123,9 +123,9 @@ func TestPendingCallLogic(t *testing.T) {
 	go hub.Run(stop)
 	defer close(stop)
 
-	timeoutFired := false
+	timeoutFired := make(chan struct{})
 	hub.CreatePendingCall("caller1", "target1", "chat1", 0, map[string]any{"type": "offer"}, 100*time.Millisecond, func() {
-		timeoutFired = true
+		close(timeoutFired)
 	})
 
 	hub.mu.RLock()
@@ -145,16 +145,19 @@ func TestPendingCallLogic(t *testing.T) {
 	hub.mu.RUnlock()
 
 	// Проверка таймаута
-	timedOut := false
+	timedOut := make(chan struct{})
 	hub.CreatePendingCall("caller2", "target2", "chat2", 0, map[string]any{"type": "offer"}, 50*time.Millisecond, func() {
-		timedOut = true
+		close(timedOut)
 	})
-	time.Sleep(80 * time.Millisecond)
-	if !timedOut {
-		t.Fatalf("expected timeout callback to be invoked")
+	select {
+	case <-timedOut:
+	case <-time.After(time.Second):
+		t.Fatal("expected timeout callback to be invoked")
 	}
-	if timeoutFired {
-		t.Fatalf("cancelled call timeout should not have fired")
+	select {
+	case <-timeoutFired:
+		t.Fatal("cancelled call timeout should not have fired")
+	case <-time.After(100 * time.Millisecond):
 	}
 }
 

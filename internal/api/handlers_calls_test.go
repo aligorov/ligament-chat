@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -37,7 +38,7 @@ func TestNotifyCoreCallStarted(t *testing.T) {
 
 	callID := uuid.New()
 	chatID := uuid.New().String()
-	srv.notifyCoreCallStarted(context.Background(), callID, callID, "alice", "Alice Smith", "bob", "Bob Jones", chatID, true)
+	srv.notifyCoreCallStarted(context.Background(), callID, callID, "alice", "Alice Smith", "bob", "Bob Jones", chatID, true, "alice")
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -97,6 +98,33 @@ func TestNotifyCoreCallEnded(t *testing.T) {
 	}
 }
 
+func TestCallEndRetriesUntilAcknowledged(t *testing.T) {
+	call, id := uuid.New(), uuid.New()
+	var attempts atomic.Int32
+	core := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			ID     uuid.UUID `json:"recorder_session_id"`
+			Reason string    `json:"reason"`
+		}
+		if json.NewDecoder(r.Body).Decode(&body) != nil || body.ID != id || body.Reason != "policy_changed" {
+			t.Error("retry lost the original recording ID or reason")
+		}
+		switch attempts.Add(1) {
+		case 1:
+			w.WriteHeader(http.StatusBadGateway)
+		case 2:
+			writeJSON(w, 200, map[string]string{"status": "pending"})
+		default:
+			writeJSON(w, 200, map[string]string{"status": "ok"})
+		}
+	}))
+	defer core.Close()
+	notifyCoreCallEnded(t.Context(), nil, core.URL, call, id, "policy_changed")
+	if attempts.Load() != 3 {
+		t.Fatal("missing retries", attempts.Load())
+	}
+}
+
 func TestCallHandlers_InvalidIDs(t *testing.T) {
 	srv := &Server{}
 
@@ -134,7 +162,7 @@ func TestActiveCallLifecycle_MissedVsConnected(t *testing.T) {
 
 	// Answered call must NEVER be consumed as missed
 	hub.StartActiveCall("alice", "Alice", "bob", "chat-1", 0, false, "call-2")
-	hub.MarkActiveCallConnected("bob", "alice")
+	hub.MarkActiveCallConnected("bob", "alice", "call-2")
 	if ac, ok := hub.ConsumeCallIfMissed("alice", "bob"); ok || ac != nil {
 		t.Fatalf("expected connected call not to be marked missed, got ok=%v call=%+v", ok, ac)
 	}

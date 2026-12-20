@@ -2,8 +2,8 @@ FROM --platform=$BUILDPLATFORM golang:1.27.2-alpine AS builder
 
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
-ARG VERSION=v0.1.27
-ARG BUILD_DATE=2026-12-18
+ARG VERSION=v0.1.28
+ARG BUILD_DATE=2026-12-20
 ARG OBFUSCATE=true
 
 WORKDIR /app
@@ -27,7 +27,7 @@ RUN if [ "$OBFUSCATE" = "true" ]; then \
     fi
 
 FROM alpine:3.21
-ARG VERSION=v0.1.27
+ARG VERSION=v0.1.28
 ARG VCS_REF=unknown
 LABEL org.opencontainers.image.source="https://github.com/aligorov/ligament-chat" \
       org.opencontainers.image.version="${VERSION}" \

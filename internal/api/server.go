@@ -2,17 +2,19 @@ package api
 
 import (
 	"net/http"
+	"sync"
 
 	"github.com/aligorov/ligament-chat/internal/store"
 )
 
 type Server struct {
-	st          *store.Store
-	hub         *Hub
-	mux         *http.ServeMux
-	dataDir     string
-	recorderURL string
-	coreURL     string
+	recordingWatches sync.Map
+	st               *store.Store
+	hub              *Hub
+	mux              *http.ServeMux
+	dataDir          string
+	recorderURL      string
+	coreURL          string
 }
 
 func NewServer(st *store.Store, hub *Hub, dataDir, recorderURL, coreURL string) *Server {
@@ -26,6 +28,9 @@ func NewServer(st *store.Store, hub *Hub, dataDir, recorderURL, coreURL string) 
 	}
 	if hub != nil {
 		hub.setCoreURL(coreURL)
+		hub.mu.Lock()
+		hub.onAnswer = func(ac ActiveCall) { s.watchRecording(ac, true) }
+		hub.mu.Unlock()
 	}
 
 	s.routes()

@@ -35,8 +35,8 @@ const (
 const (
 	MsgKindText       = "text"
 	MsgKindSecret     = "secret"      // One-time self-destructing secret
-	MsgKindActionCard = "action_card"  // 2FA approval card
-	MsgKindLinkCall   = "link_call"    // WebRTC call status / invite
+	MsgKindActionCard = "action_card" // 2FA approval card
+	MsgKindLinkCall   = "link_call"   // WebRTC call status / invite
 	MsgKindSystem     = "system"
 )
 
@@ -134,6 +134,8 @@ type CallSession struct {
 	CalleeUserID      string     `json:"callee_user_id"`
 	Status            string     `json:"status"` // ringing, active, ended, rejected, missed
 	IsRecorded        bool       `json:"is_recorded"`
+	IsVideo           bool       `json:"is_video"`
+	RecordingActor    string     `json:"-"`
 	RecorderSessionID *uuid.UUID `json:"recorder_session_id,omitempty"`
 	StartedAt         *time.Time `json:"started_at,omitempty"`
 	EndedAt           *time.Time `json:"ended_at,omitempty"`

@@ -323,7 +323,7 @@ func TestIntegration_Chat_Forum_Topics_HighWaterMark(t *testing.T) {
 }
 
 func TestIntegration_WebSocket_Realtime_Broadcast(t *testing.T) {
-	srv, _, _, corePriv, coreID := setupTestEnvironment(t)
+	srv, st, _, corePriv, coreID := setupTestEnvironment(t)
 	httpServer := httptest.NewServer(srv)
 	defer httpServer.Close()
 
@@ -336,7 +336,12 @@ func TestIntegration_WebSocket_Realtime_Broadcast(t *testing.T) {
 	}
 	defer ws.Close()
 
-	chatID := uuid.New()
+	chat, err := st.GetOrCreateDirectChat(t.Context(), "alice", uuid.NewString(), "Alice", "Bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	chatID := chat.ID
+	readTestCallWS(t, ws, "presence.snapshot")
 	// Присоединяемся к комнате чата
 	joinMsg := HubMessage{
 		Type:   "room.join",
@@ -346,7 +351,9 @@ func TestIntegration_WebSocket_Realtime_Broadcast(t *testing.T) {
 		t.Fatalf("WriteJSON room.join: %v", err)
 	}
 
-	time.Sleep(50 * time.Millisecond)
+	// A typing echo confirms that room membership is effective before broadcast.
+	writeTestCallWS(t, ws, HubMessage{Type: "chat.typing", ChatID: chatID.String()})
+	readTestCallWS(t, ws, "chat.typing")
 
 	// Шлём broadcast через Hub
 	srv.hub.BroadcastToRoom("chat:"+chatID.String(), HubMessage{
